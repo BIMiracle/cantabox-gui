@@ -752,6 +752,11 @@ export component SettingsPage inherits VerticalLayout {
                                     clicked => { tun.cancel(); }
                                 }
                             }
+                            Divider { }
+                            SettingRow {
+                                title: @tr("没有断网保护");
+                                note: @tr("内核重启期间（换订阅类型、改端口、sing-box 订阅有更新等）流量不经代理、直接连出；内核崩溃或起不来时也一样");
+                            }
                         }
                     }
                 }

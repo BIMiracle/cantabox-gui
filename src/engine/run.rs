@@ -6,6 +6,7 @@ use crate::kernel::{Flavor, Kernel};
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{RunInfo, Settings, write_private};
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime};
 
 /// 从 sing-box 的可用配置读回控制接口，回退时按原样重起
@@ -47,7 +48,7 @@ fn sync_mode(good: &Path, mode: &str) -> Option<()> {
     let mut v: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&std::fs::read(good).ok()?).ok()?;
     if v.get("mode")?.as_str()? != mode {
         v["mode"] = mode.into();
-        write_private(good, serde_yaml_ng::to_string(&v).ok()?.as_bytes()).ok()?;
+        write_private(good, config::to_mihomo(&v).ok()?.as_bytes()).ok()?;
     }
     Some(())
 }
@@ -163,13 +164,14 @@ impl Engine {
     }
 
     pub(super) fn persist_run(&self, g: &Inner) {
+        let proxy = self.sysproxy_port();
         let r = match (&g.kernel, &g.params) {
             (Some(k), Some(p)) => RunInfo {
                 pid: k.pid(),
                 port: p.controller_port,
                 secret: p.secret.clone(),
-                proxy_applied: g.sysproxy_port.is_some(),
-                proxy_port: g.sysproxy_port,
+                proxy_applied: proxy.is_some(),
+                proxy_port: *proxy,
                 relay: g.relay.as_ref().map(Kernel::proc_ref),
                 compat: g.compat.clone(),
                 relay_spare: g.relay_spare.clone(),
@@ -177,13 +179,13 @@ impl Engine {
                 singbox: k.flavor == Flavor::SingBox,
                 service: k.in_service(),
             },
-            _ if g.sysproxy_port.is_some() || g.relay_spare.is_some() || g.starting.is_some() => {
+            _ if proxy.is_some() || g.relay_spare.is_some() || g.starting.is_some() => {
                 RunInfo {
                     pid: 0,
                     port: 0,
                     secret: String::new(),
-                    proxy_applied: g.sysproxy_port.is_some(),
-                    proxy_port: g.sysproxy_port,
+                    proxy_applied: proxy.is_some(),
+                    proxy_port: *proxy,
                     // 换主内核的半路上旧中转还活着，也要记着
                     relay: g.relay.as_ref().map(Kernel::proc_ref),
                     compat: None,
@@ -225,15 +227,15 @@ impl Engine {
                 aim_global(k, &m);
             }
         }
-        if s.system_proxy != g.sysproxy_port.is_some()
-            && let Err(e) = self.set_proxy(g, s.system_proxy)
-        {
-            eprintln!("cantabox-gui: 设置系统代理失败: {e}");
+        let proxied = self.sysproxy_port().is_some();
+        if s.system_proxy != proxied || Self::proxy_failed(g) {
+            let _ = self.set_proxy(g, s.system_proxy);
         }
     }
 
     pub fn start(&self) -> Result<(), String> {
         let mut g = self.g();
+        g.started = true;
         let s = self.store.load_settings();
         if self.store.settings_broken() {
             let e = tr!(
@@ -243,7 +245,7 @@ impl Engine {
             g.error = Some(e.into());
         }
         if let Some(info) = self.store.load_run() {
-            g.sysproxy_port = info
+            *self.sysproxy_port() = info
                 .proxy_applied
                 .then(|| info.proxy_port.unwrap_or(s.mixed_port));
             // 上次在换 sing-box 的过程中被杀：无法判断 mihomo 指向哪个，停掉换到一半的，整体重来
@@ -456,14 +458,35 @@ impl Engine {
 
     /// 托盘退出（含注销、关机，见 `platform::on_exit`）。可能被调用两次
     pub fn shutdown(&self) {
+        // 先关代理：注销、关机时系统只给几秒，停内核可能要等，正在起内核、重载的话引擎锁也要等
+        self.quitting.store(true, Relaxed);
+        let off = || {
+            let mut applied = self.sysproxy_port();
+            let Some(port) = *applied else { return };
+            let bypass = self.store.load_settings().proxy_bypass;
+            if (self.proxy.set)(port, false, &bypass).is_ok() {
+                *applied = None;
+                // 下面还在等的时候被杀，下次启动要知道已经关了
+                if let Some(run) = self.store.load_run() {
+                    let _ = self.store.save_run(&RunInfo {
+                        proxy_applied: false,
+                        proxy_port: None,
+                        ..run
+                    });
+                }
+            }
+        };
+        off();
         let mut g = self.g();
-        // 先关代理：注销、关机时系统只给几秒，停内核可能要等
-        if g.sysproxy_port.is_some() {
-            let _ = self.set_proxy(&mut g, false);
-        }
+        off(); // 刚才没关成的再试一次
+        let owns = g.kernel.is_some() || g.relay.is_some() || self.sysproxy_port().is_some();
         Self::stop_kernels(&mut g);
         g.params = None;
-        self.persist_run(&g); // 代理没关成就留着记录，下次启动再关
+        // 还没接管就退出：记录是上次的，留给下次启动收拾
+        if g.started || owns {
+            self.persist_run(&g); // 代理没关成就留着记录，下次启动再关
+        }
+        self.quitting.store(false, Relaxed);
     }
 }
 
@@ -473,7 +496,7 @@ mod tests {
     #[cfg(unix)]
     use crate::engine::ServiceCfg;
     use crate::engine::testing::{
-        Down, GOOD, SB, SUPERSET, engine_on, engine_with_sb, main_of, mihomo_pid, port_open,
+        Down, GOOD, SB, SUPERSET, engine_on, engine_with_sb, idle, main_of, mihomo_pid, port_open,
         relay_creds, relay_pid, serve, socks_auth, t, t2, test_singbox, tun_setting,
     };
     #[cfg(unix)]
@@ -571,6 +594,54 @@ mod tests {
             t.eng.inner.lock().unwrap().relay.as_mut().unwrap().exited(),
             "退避期内不应重起"
         );
+    }
+
+    /// 接管来的内核一时没应答（负载高、换页）不是退出了。当成退出又停不掉它，新内核就一直报端口被占。
+    /// 真要停的时候，不应答的也要停掉
+    #[cfg(unix)]
+    #[test]
+    fn adopted_kernel_survives_a_slow_answer() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        let pid = mihomo_pid(&t.eng);
+        let signal = |s| unsafe { libc::kill(pid as i32, s) };
+        let e = engine_on(&t.store, &t.bin, &t.calls);
+        e.start().unwrap();
+        signal(libc::SIGSTOP);
+        e.tick();
+        signal(libc::SIGCONT);
+        let after = e.inner.lock().unwrap().kernel.as_ref().map(|k| k.pid());
+        signal(libc::SIGSTOP);
+        e.shutdown();
+        // 它是 `t.eng` 的子进程，死了要由那边回收。系统先让它查不到、再让父进程收得到，中间差一点点
+        let gone = {
+            let mut g = t.eng.inner.lock().unwrap();
+            let k = g.kernel.as_mut().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !k.exited() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            k.exited()
+        };
+        signal(libc::SIGKILL);
+        assert_eq!((after, gone), (Some(pid), true));
+        assert!(t.store.load_run().is_none());
+    }
+
+    /// 上次托盘崩溃、内核还在，这次还没来得及接管就退出（马上注销、套接字建不起来）：
+    /// 记录要留着，不然旧内核成了孤儿，系统代理也没人关
+    #[test]
+    fn shutdown_before_start_keeps_the_record() {
+        let (_d, store, eng) = idle();
+        let run = serde_json::json!({
+            "pid": 1, "port": 1, "secret": "s", "proxy_applied": true, "proxy_port": 9527
+        });
+        store
+            .save_run(&serde_json::from_value(run).unwrap())
+            .unwrap();
+        eng.shutdown();
+        assert!(store.load_run().is_some());
     }
 
     #[test]

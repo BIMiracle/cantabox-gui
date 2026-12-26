@@ -506,7 +506,9 @@ mod tests {
         };
         let lines = t.eng.rule_book().lines;
         let b_line = "DOMAIN-SUFFIX, b.example, a";
-        assert_eq!(lines, ["DOMAIN,a.example,DIRECT", b_line, "MATCH,PROXY"]);
+        // 最后一条是我们加的，见 `config::reject_leftover`
+        let ends = ["MATCH,PROXY", "MATCH,REJECT"];
+        assert_eq!(lines, ["DOMAIN,a.example,DIRECT", b_line, ends[0], ends[1]]);
 
         t.eng.set_rule(&id, b_line, false, 1).unwrap();
         assert_eq!(rules_of(&t.eng), ["a.example>DIRECT", ">PROXY"]);

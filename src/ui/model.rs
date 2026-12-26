@@ -208,7 +208,14 @@ pub fn banner(st: Result<&Status, &str>) -> Option<(&'static str, String, bool)>
     let Some(e) = &st.error else {
         // 开关看着是开的，其实已经被别的程序改掉
         let e = st.proxy_error.as_ref()?;
-        let title = tr!("系统代理没有生效", "The system proxy is not in effect");
+        let title = if st.system_proxy {
+            tr!("系统代理没有生效", "The system proxy is not in effect")
+        } else {
+            tr!(
+                "系统代理没有关掉",
+                "The system proxy could not be turned off"
+            )
+        };
         return Some((title, headline(e), false));
     };
     let title = match (st.running, st.bad_config) {
@@ -973,14 +980,17 @@ mod tests {
             Some(("内核未运行", "自检失败".into(), true))
         );
         // 系统代理被别的程序改掉、已经停手：开关看着是开的，要说出来；内核的错误更要紧
-        for (error, want) in [
-            (None, ("系统代理没有生效", "已停手".into(), false)),
+        for (on, error, want) in [
+            (true, None, ("系统代理没有生效", "已停手".into(), false)),
+            (false, None, ("系统代理没有关掉", "已停手".into(), false)),
             (
+                true,
                 Some("出错"),
                 ("上次操作没有成功，内核照常在跑", "出错".into(), true),
             ),
         ] {
             let mut st = status(true, error, Some("a"));
+            st.system_proxy = on;
             st.proxy_error = Some("已停手".into());
             assert_eq!(banner(Ok(&st)), Some(want));
         }

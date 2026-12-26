@@ -821,6 +821,23 @@ mod tests {
         }
     }
 
+    /// http 节点不收 UDP：指给它的 UDP 包要丢掉，不能从本机直接发出去（`config::reject_leftover`）
+    #[test]
+    fn udp_the_node_cannot_carry_is_not_sent_directly() {
+        let Some(bin) = bin() else { return };
+        let ((open, _), (to, got)) = (udp_echo(), udp_echo());
+        let sub = format!(
+            "proxies: [{{name: n, type: http, server: 127.0.0.1, port: 1}}]\n\
+             rules: ['DST-PORT,{open},DIRECT', 'MATCH,n']\n"
+        );
+        let (_d, _k, port) = real_mihomo(&bin, &sub);
+        // 明写直连的收得到，说明下面收不到是被拒绝了，不是包没发出去
+        let long = Duration::from_secs(5);
+        assert!(socks_udp("127.0.0.1", port, open, "direct", long));
+        socks_udp("127.0.0.1", port, to, "leak", Duration::from_millis(500));
+        assert!(got.lock().unwrap().is_empty(), "UDP 直连出去了");
+    }
+
     /// 两个内核“连接、规则、日志”的应答形状（4b 设计 §3）：界面按这些字段解析
     #[test]
     fn connections_rules_and_logs_against_real_kernels() {

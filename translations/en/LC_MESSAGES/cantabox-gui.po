@@ -347,6 +347,12 @@ msgstr "TUN service"
 msgid "会先关掉 TUN，经 TUN 的连接中断"
 msgstr "TUN is turned off first; connections through it will drop"
 
+msgid "没有断网保护"
+msgstr "No kill switch"
+
+msgid "内核重启期间（换订阅类型、改端口、sing-box 订阅有更新等）流量不经代理、直接连出；内核崩溃或起不来时也一样"
+msgstr "While the core restarts (switching subscription types, changing ports, an updated sing-box subscription, etc.), traffic connects directly, not through the proxy. The same happens if the core crashes or cannot start"
+
 msgid "卸载中…"
 msgstr "Uninstalling…"
 

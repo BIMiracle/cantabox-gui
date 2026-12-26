@@ -530,6 +530,31 @@ pub fn registered() -> bool {
     std::path::Path::new(SERVICE_PLIST).exists() || std::path::Path::new(SERVICE_DIR).exists()
 }
 
+/// 进程什么时候起的（1970 年起的微秒）。没有这个进程、已经死了是 None
+#[cfg(target_os = "macos")]
+pub fn process_started(pid: u32) -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: 缓冲区就是这一种要的结构，大小如实给；写满了才读，全零也是合法的值
+    unsafe {
+        let pid = i32::try_from(pid).ok()?;
+        let n = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        );
+        let info = info.assume_init();
+        (n == size).then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    }
+}
+
+/// 系统设置里只能按网络服务关 IPv6，管不到 TUN 的网卡
+pub fn no_ipv6() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

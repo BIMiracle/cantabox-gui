@@ -30,7 +30,9 @@ use std::time::Duration;
 /// 5：禁 easytier 节点、拒绝从 wireguard 端点进来的连接（订阅方能反向连进来）；订阅不能换地理数据
 /// 6：过滤代理多放行单节点测速、节点集与规则集（7a）、内核内存（7d）；`harden` 放行局域网开关与单独的 HTTP、SOCKS 端口（7b）。
 /// 第七阶段的改动都算在这一版，不再加一
-pub const PROTO: u32 = 6;
+/// 7：TUN 一律接管 IPv6（系统禁用了的除外）；sing-box 出站改成只放行认识的（`bridge` 能改路由表）；
+/// 拒绝靠 YAML 别名撑大的配置；写给 mihomo 的配置改成 JSON（重新输出 YAML 会丢引号）
+pub const PROTO: u32 = 7;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Req {
@@ -129,7 +131,12 @@ pub(crate) fn name(f: Flavor) -> &'static str {
 }
 
 fn connect(socket: &Path) -> io::Result<Stream> {
-    Stream::connect(socket.to_fs_name::<GenericFilePath>()?)
+    let conn = Stream::connect(socket.to_fs_name::<GenericFilePath>()?)?;
+    // 测试里的临时服务是当前用户起的
+    if socket == Path::new(crate::platform::SERVICE_SOCKET) {
+        crate::platform::check_pipe_owner(&conn, false)?;
+    }
+    Ok(conn)
 }
 
 fn exchange(conn: Stream, req: &Req) -> Result<Resp, String> {

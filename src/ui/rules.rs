@@ -30,6 +30,7 @@ impl Rule {
 /// 顺序就是内核匹配的顺序。`providers` 是 `/providers/rules` 的应答，取规则集条数；
 /// `geoip` 按代码数内核没数的 GEOIP 规则
 pub fn parse(v: &Value, providers: &Value, geoip: impl Fn(&str) -> Option<u64>) -> Vec<Rule> {
+    let mut matched = false;
     v["rules"]
         .as_array()
         .into_iter()
@@ -51,7 +52,10 @@ pub fn parse(v: &Value, providers: &Value, geoip: impl Fn(&str) -> Option<u64>) 
                     .then(|| text("payload"))
                     .and_then(|name| providers["providers"][name.as_str()]["ruleCount"].as_u64()),
             };
-            let payload = if kind == "Match" {
+            let payload = if kind == "Match" && std::mem::replace(&mut matched, true) {
+                // 前一条什么都收，走得到这里的只有它的节点不收的 UDP（见 `config::reject_leftover`）
+                tr!("节点不支持的 UDP", "UDP the node cannot carry").into()
+            } else if kind == "Match" {
                 tr!("其余全部", "Everything else").into()
             } else {
                 text("payload")
@@ -205,7 +209,8 @@ mod tests {
           {"type":"GeoIP","payload":"cn","proxy":"DIRECT","size":0},
           {"type":"GeoIP","payload":"us","proxy":"PROXY","size":7},
           {"type":"GeoIP","payload":"xx","proxy":"PROXY","size":0},
-          {"type":"Match","payload":"","proxy":"PROXY","size":-1}]}"#;
+          {"type":"Match","payload":"","proxy":"PROXY","size":-1},
+          {"type":"Match","payload":"","proxy":"REJECT","size":-1}]}"#;
         assert_eq!(
             rules(mihomo),
             [
@@ -220,6 +225,8 @@ mod tests {
                 row("GeoIP", "us", "7 条", "PROXY"),
                 row("GeoIP", "xx", "", "PROXY"),
                 row("Match", "其余全部", "", "PROXY"),
+                // 我们接在最后的那条：别让人以为其余的都被拒绝了
+                row("Match", "节点不支持的 UDP", "", "REJECT"),
             ]
         );
         // sing-box：出站包在 route(…) 里，别的动作原样

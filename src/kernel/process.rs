@@ -12,6 +12,8 @@ pub struct Kernel {
     pub api: Api,
     pid: u32,
     child: Option<Child>,
+    /// 接管来的进程什么时候起的（`platform::process_started`）。pid 会被别的进程复用，两样都对得上才是它
+    started: Option<u64>,
     /// 内核跑在 TUN 服务（root）里时的套接字。服务位置的内核不是我们的子进程，
     /// 也不能由用户 kill，停止与重载都要经服务（3a 设计 §4.2）
     svc: Option<PathBuf>,
@@ -124,6 +126,7 @@ impl Kernel {
             },
             pid: child.id(),
             child: Some(child),
+            started: None,
             svc: None,
         };
         started(k.proc_ref());
@@ -204,6 +207,7 @@ impl Kernel {
                 },
                 pid,
                 child: None,
+                started: None,
                 svc: Some(socket.to_path_buf()),
             }),
             Resp::Err(e) => Err(e),
@@ -227,8 +231,19 @@ impl Kernel {
             api,
             pid: r.pid,
             child: None,
+            // 刚答过话，这个 pid 现在就是它
+            started: crate::platform::process_started(r.pid),
             svc: svc.map(Path::to_path_buf),
         })
+    }
+
+    /// 接管来的还是不是当时那个进程。控制接口一次没应答（负载高、换页）不能当成退出了：
+    /// 那样既不停它，新内核又会一直报端口被占。读不到进程起始时间的才只能看应答
+    fn adopted_alive(&self) -> bool {
+        match self.started {
+            Some(t) => crate::platform::process_started(self.pid) == Some(t),
+            None => self.api.alive(),
+        }
     }
 
     pub fn in_service(&self) -> bool {
@@ -288,7 +303,7 @@ impl Kernel {
         }
         match &mut self.child {
             Some(c) => !matches!(c.try_wait(), Ok(None)),
-            None => !self.api.alive(),
+            None => !self.adopted_alive(),
         }
     }
 
@@ -324,13 +339,26 @@ impl Kernel {
             let _ = c.wait();
             return;
         }
-        // 接管来的进程不是我们的子进程，按 pid 终止。控制接口（带随机密钥）不应答就说明它已经死了，
-        // pid 可能已被别的进程复用（Windows 回收很快），这时不能再发信号（设计 §7：防止误杀别的进程）
-        if !self.api.alive() {
+        // 接管来的进程不是我们的子进程，按 pid 终止。它已经死了的话 pid 可能已被别的进程复用
+        // （Windows 回收很快），这时不能再发信号（设计 §7：防止误杀别的进程）
+        if !self.adopted_alive() {
             return;
         }
+        let gone_in = |secs| {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            while self.adopted_alive() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            !self.adopted_alive()
+        };
         terminate(self.pid);
-        self.wait_api_gone();
+        let _gone = gone_in(3);
+        // 不理会 SIGTERM 的，同上面自己起的。没有起始时间就说不准还是不是它，不能硬杀
+        #[cfg(unix)]
+        if !_gone && self.started.is_some() {
+            signal(self.pid, libc::SIGKILL);
+            gone_in(1);
+        }
     }
 
     fn wait_api_gone(&self) {
@@ -349,11 +377,16 @@ pub(crate) fn terminate(pid: u32) {
     let _ = quiet(&mut Command::new("taskkill"))
         .args(["/PID", &pid.to_string(), "/F"])
         .output();
-    // 0 和负数指的是一整组进程，不能发
     #[cfg(unix)]
+    signal(pid, libc::SIGTERM);
+}
+
+#[cfg(unix)]
+fn signal(pid: u32, sig: i32) {
+    // 0 和负数指的是一整组进程，不能发
     if let Ok(pid @ 1..) = i32::try_from(pid) {
         // SAFETY: 只传整数；进程已经没了就返回错误，不用管
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        unsafe { libc::kill(pid, sig) };
     }
 }
 
@@ -505,21 +538,26 @@ mod tests {
 
     #[test]
     fn stop_does_not_signal_a_dead_adopted_pid() {
-        // 接管来的内核死了以后 pid 可能已被别的进程复用：控制接口不应答就不能再按 pid 终止
+        // 接管来的内核死了以后 pid 可能已被别的进程复用：起始时间对不上，或读不到时控制接口不应答，
+        // 都不能再按 pid 终止
         let mut other = Command::new("sleep").arg("30").spawn().unwrap();
-        let mut k = Kernel {
-            flavor: Flavor::Mihomo,
-            api: Api {
-                port: free_port(),
-                secret: "sek".into(),
-            },
-            pid: other.id(),
-            child: None,
-            svc: None,
-        };
-        k.stop();
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(other.try_wait().unwrap().is_none(), "无关进程被误杀");
+        for started in [None, Some(1)] {
+            let mut k = Kernel {
+                flavor: Flavor::Mihomo,
+                api: Api {
+                    port: free_port(),
+                    secret: "sek".into(),
+                },
+                pid: other.id(),
+                child: None,
+                started,
+                svc: None,
+            };
+            assert!(k.exited());
+            k.stop();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(other.try_wait().unwrap().is_none(), "无关进程被误杀");
+        }
         let _ = other.kill();
         let _ = other.wait();
     }
@@ -541,6 +579,7 @@ mod tests {
             },
             pid,
             child: Some(child),
+            started: None,
             svc: None,
         };
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -774,6 +813,7 @@ mod tests {
             },
             pid,
             child: Some(child),
+            started: None,
             svc: None,
         };
         // 等 trap 装好再停，不然 SIGTERM 落在装 trap 之前会直接杀死 sh

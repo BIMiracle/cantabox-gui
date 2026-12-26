@@ -581,7 +581,7 @@ mod tests {
         assert_eq!(mode.unwrap()["mode"], "global");
         // 模式是起之前写进可用配置的，不靠起来后再改
         let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
-        assert!(good.contains("mode: global"), "{good}");
+        assert!(good.contains(r#""mode": "global""#), "{good}");
         assert_eq!(t.eng.check_updates()[0].newer, None);
     }
 

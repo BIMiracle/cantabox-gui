@@ -246,18 +246,28 @@ impl Engine {
 
     fn restore_from(&self, new: Backup) -> Result<(), String> {
         let mut g = self.g();
-        write_private(
-            &self.store.dir().join("before-restore.json"),
-            &backup::export(&self.store)?,
-        )
-        .map_err(|e| {
+        let before = backup::export(&self.store)?;
+        let kept = self.store.dir().join("before-restore.json");
+        write_private(&kept, &before).map_err(|e| {
             trf!(
                 "恢复前保存当前数据失败：{e}",
                 "Cannot save the current data before restoring: {e}"
             )
         })?;
         let local = self.store.load_settings();
-        backup::write(&self.store, &new)?;
+        if let Err(e) = backup::write(&self.store, &new) {
+            return Err(match backup::undo(&self.store, &before) {
+                Ok(()) => trf!(
+                    "没有恢复，数据还是原来的：{e}",
+                    "Not restored; your data is unchanged: {e}"
+                ),
+                Err(_) => trf!(
+                    "恢复到一半失败，原来的数据也没能全部换回：{e}。完整的一份在 {}，解决后可以从它恢复",
+                    "The restore failed halfway and your previous data could not be fully put back: {e}. A complete copy is in {}; restore from it once the problem is fixed",
+                    kept.display()
+                ),
+            });
+        }
         g.retry_update_at.clear();
         // 同 `set_port`：绑不上就不换。三个一起换或一起不换，混着用可能撞在一起；
         // 本机正用着的不算被占，换的时候先停旧内核再起新的
@@ -290,7 +300,8 @@ impl Engine {
             ] {
                 let _ = std::fs::remove_file(good);
             }
-            if g.sysproxy_port.is_some() {
+            let proxied = self.sysproxy_port().is_some();
+            if proxied {
                 let _ = self.set_proxy(&mut g, false);
             }
             self.persist_run(&g);
@@ -799,6 +810,63 @@ mod tests {
         assert!(eng.chores().retry_backup_at.is_none());
         eng.set_backup_every(0).unwrap();
         assert_eq!(eng.status().backup_error, None);
+    }
+
+    /// 恢复写到一半失败（磁盘满、文件写不进去）：换回原来的，不能剩一半新一半旧。
+    /// 换也换不回去的，告诉用户完整的一份在哪
+    #[test]
+    fn half_done_restore_is_rolled_back() {
+        const NEW: &str = "cccccccc";
+        let fill = |store: &Store, id: &str, script: &str| {
+            let sub: crate::store::SubMeta = serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "url": "https://h.example/x", "kind": "mihomo", "updated_at": 0
+            }))
+            .unwrap();
+            store.save_sub(&sub, Some(GOOD)).unwrap();
+            std::fs::write(store.script_file(script).unwrap(), "// x").unwrap();
+            let meta = crate::store::ScriptMeta {
+                id: script.into(),
+                name: "s".into(),
+                on: true,
+            };
+            let settings = Settings {
+                active: Some(id.into()),
+                scripts: Some(vec![meta]),
+                ..Default::default()
+            };
+            store.save_settings(&settings).unwrap();
+        };
+        let (_other, from) = bare(no_service());
+        fill(&from.store, "bbbbbbbb", NEW);
+        let new = backup::export(&from.store).unwrap();
+
+        for undone in [true, false] {
+            let (_d, eng) = bare(no_service());
+            let store = &eng.store;
+            fill(store, "aaaaaaaa", "dddddddd");
+            // 本机写坏的覆写不能挡住换回去
+            store.write_override(None, Some("nonsense: 1")).unwrap();
+            let before = backup::export(store).unwrap();
+            // 用占住位置的目录代替写不进去
+            let block = |id: &str| store.script_file(id).unwrap().join("x");
+            std::fs::create_dir_all(block(NEW)).unwrap();
+            let file = store.dir().join("in.json");
+            std::fs::write(&file, &new).unwrap();
+            if !undone {
+                // 临时文件的位置占住，原来的读得出、写不回
+                let old = store.script_file("dddddddd").unwrap();
+                std::fs::create_dir_all(old.with_extension("js.tmp")).unwrap();
+            }
+            let e = eng.restore(&file).unwrap_err();
+            let kept = store.dir().join("before-restore.json");
+            assert_eq!(e.contains(&kept.display().to_string()), !undone, "{e}");
+            assert!(e.contains("写入数据失败"), "{e}");
+            assert_eq!(std::fs::read(&kept).unwrap(), before);
+            if undone {
+                let now = backup::export(store).unwrap();
+                assert!(now == before, "{}", String::from_utf8_lossy(&now));
+            }
+        }
     }
 
     /// 名字从窗口来，会拼进路径
