@@ -23,8 +23,10 @@ import tempfile
 import time
 
 PFX = f"cbxgw{os.getpid()}"
-NS = {r: f"{PFX}{r}" for r in ("main", "gw", "dev")}
+NS = {r: f"{PFX}{r}" for r in ("main", "gw", "dev", "wlan")}
 MAIN_IP, GW_IP, DEV_IP, NET_IP = "10.77.0.1", "10.77.0.2", "10.77.0.10", "203.0.113.9"
+# 旁路由上另一块网卡那边的网络（没被选中）
+WLAN_GW_IP, WLAN_IP = "10.88.0.1", "10.88.0.2"
 CTL = ("127.0.0.1", 9090, "test-secret")
 PROCS = []
 FAILED = []
@@ -184,12 +186,26 @@ def lab_up(work, rp_filter):
         sh("ip", "link", "set", b, "name", "eth0", ns=role)
         sh("ip", "addr", "add", f"{ip}/24", "dev", "eth0", ns=role)
         sh("ip", "link", "set", "eth0", "up", ns=role)
+    # 旁路由的第二块网卡 eth1，直连一个“别的网络”里的设备（没被选中的那块）
+    a, b = f"cb{os.getpid() % 10000}wa", f"cb{os.getpid() % 10000}wb"
+    sh("ip", "link", "add", a, "type", "veth", "peer", "name", b)
+    sh("ip", "link", "set", a, "netns", NS["gw"])
+    sh("ip", "link", "set", b, "netns", NS["wlan"])
+    sh("ip", "link", "set", a, "name", "eth1", ns="gw")
+    sh("ip", "link", "set", b, "name", "eth0", ns="wlan")
+    sh("ip", "addr", "add", f"{WLAN_GW_IP}/24", "dev", "eth1", ns="gw")
+    sh("ip", "addr", "add", f"{WLAN_IP}/24", "dev", "eth0", ns="wlan")
+    sh("ip", "link", "set", "eth1", "up", ns="gw")
+    sh("ip", "link", "set", "eth0", "up", ns="wlan")
+    sh("ip", "route", "add", "default", "via", WLAN_GW_IP, ns="wlan")
     sh("ip", "addr", "add", f"{MAIN_IP}/24", "dev", "br0", ns="main")
     sh("ip", "link", "set", "br0", "up", ns="main")
     sh("ip", "addr", "add", f"{NET_IP}/32", "dev", "lo", ns="main")
     sh("ip", "route", "add", "default", "via", MAIN_IP, ns="gw")
     sh("ip", "route", "add", "default", "via", GW_IP, ns="dev")
-    for key in ("all", "default", "eth0"):
+    # 主路由回得去那个网络：直连泄漏时 TCP 也能看见
+    sh("ip", "route", "add", "10.88.0.0/24", "via", GW_IP, ns="main")
+    for key in ("all", "default", "eth0", "eth1"):
         sysctl_write("gw", f"ipv4/conf/{key}/rp_filter", str(rp_filter))
     log = os.path.join(work, "main-seen.log")
     open(log, "w").close()
@@ -230,13 +246,17 @@ class Gateway:
     def __init__(self, dev="eth0", block=True):
         self.dev, self.block = dev, block
 
+    def selector(self):
+        # 本来没人转发：挡掉所有网卡进来的（`ip_forward` 是全局的）；本来就在转发（Docker 主机）：只挡选定的
+        return ("not", "iif", "lo") if self.saved["ipv4/ip_forward"] == "0" else ("iif", self.dev)
+
     def on(self):
         self.saved = sysctl_read("gw")
         if self.block:
             for fam in ("-4", "-6"):
-                sh("ip", fam, "rule", "add", "pref", "9120", "iif", self.dev, "lookup", "main",
+                sh("ip", fam, "rule", "add", "pref", "9120", *self.selector(), "lookup", "main",
                    "suppress_prefixlength", "0", ns="gw")
-                sh("ip", fam, "rule", "add", "pref", "9121", "iif", self.dev, "unreachable", ns="gw")
+                sh("ip", fam, "rule", "add", "pref", "9121", *self.selector(), "unreachable", ns="gw")
         # 不动 send_redirects：有阻断规则时，设备的包不会从同一块网卡再转发出去，也就不会触发 ICMP 重定向
         # （去掉阻断规则的反证里，设备的路由也没被带走，见 --no-block）
         sysctl_write("gw", "ipv4/ip_forward", "1")
@@ -278,17 +298,19 @@ tun:
   auto-redirect: true
   auto-detect-interface: true
   dns-hijack: ["any:53"]
+  FILTER  # 只管选定网卡的办法，见 --filter
 rules:
   - MATCH,DIRECT
 """
 
 
-def singbox_config():
+def singbox_config(filt="exclude"):
+    tun = {"exclude": {"exclude_interface": ["eth1"]}, "include": {"include_interface": ["eth0"]}, "none": {}}[filt]
     return json.dumps({
         "log": {"level": "warn"},
         "dns": {"servers": [{"type": "hosts", "tag": "h", "predefined": {"echo.test": "203.0.113.9"}}], "final": "h"},
         "inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-                      "auto_route": True, "auto_redirect": True, "stack": "system"}],
+                      "auto_route": True, "auto_redirect": True, "stack": "system", **tun}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"auto_detect_interface": True, "final": "direct", "rules": [{"port": 53, "action": "hijack-dns"}]},
         "experimental": {"clash_api": {"external_controller": f"{CTL[0]}:{CTL[1]}", "secret": CTL[2]}},
@@ -296,8 +318,8 @@ def singbox_config():
 
 
 class Core:
-    def __init__(self, kind, bins, work):
-        self.kind, self.bins, self.work, self.n, self.p = kind, bins, work, 0, None
+    def __init__(self, kind, bins, work, filt="exclude"):
+        self.kind, self.bins, self.work, self.n, self.p, self.filter = kind, bins, work, 0, None, filt
 
     def start(self):
         self.n += 1
@@ -305,11 +327,12 @@ class Core:
         os.makedirs(home, exist_ok=True)
         if self.kind == "mihomo":
             cfg = os.path.join(home, "config.yaml")
-            open(cfg, "w").write(MIHOMO)
+            line = {"exclude": "exclude-interface: [eth1]", "include": "include-interface: [eth0]", "none": "#"}[self.filter]
+            open(cfg, "w").write(MIHOMO.replace("FILTER", line))
             cmd = [os.path.join(self.bins, "mihomo"), "-d", home, "-f", cfg]
         else:
             cfg = os.path.join(home, "config.json")
-            open(cfg, "w").write(singbox_config())
+            open(cfg, "w").write(singbox_config(self.filter))
             cmd = [os.path.join(self.bins, "sing-box"), "--disable-color", "run", "-c", cfg, "-D", home]
         self.log = os.path.join(self.work, f"{self.kind}-{self.n}.log")
         self.p = background("gw", *cmd, log=self.log, wrap=True)
@@ -343,12 +366,46 @@ def seen_since(log, mark):
     return open(log).read().splitlines()[mark:]
 
 
+def other_network(seen, when):
+    """没选中的那块网卡那边：出不去、也用不上本机的代理和 DNS"""
+    mark = len(seen_since(seen, 0))
+    t, u = client("tcp", NET_IP, 7000, ns="wlan"), client("udp", NET_IP, 7000, ns="wlan")
+    say(t.startswith("FAIL") and u.startswith("FAIL"), f"{when}，别的网卡那边出不去", f"{t} / {u}")
+    q = client("dns-udp", WLAN_GW_IP, 53, ns="wlan")
+    say(q.startswith("FAIL"), f"{when}，别的网卡那边用不了本机的 DNS 劫持", q)
+    time.sleep(0.5)
+    leaked = [x for x in seen_since(seen, mark) if WLAN_IP in x or GW_IP in x]
+    say(not leaked, f"{when}，主路由没有收到来自别的网络的包", ",".join(leaked))
+
+
+HOLD = r"""
+import socket, sys, time
+s = socket.socket(); s.settimeout(3); s.connect((sys.argv[1], 7000)); time.sleep(1.5); s.sendall(b"hi"); s.recv(100)
+"""
+
+
+def own_traffic_uses_core():
+    """旁路由自己发出的连接要在内核的连接列表里（不能因为限了网卡就绕开内核直连）"""
+    hold = subprocess.Popen(["ip", "netns", "exec", NS["gw"], sys.executable, "-c", HOLD, NET_IP])
+    time.sleep(0.7)
+    out = py("gw", HTTP, "/connections", timeout=5)
+    hold.wait(10)
+    try:
+        conns = json.loads(out).get("connections") or []
+    except ValueError:
+        conns = []
+    mine = [c for c in conns if c["metadata"].get("destinationIP") == NET_IP
+            and c["metadata"].get("sourceIP") not in (DEV_IP, WLAN_IP) and c["metadata"].get("network") == "tcp"]
+    brief = [(c["metadata"].get("network"), c["metadata"].get("sourceIP"), c["metadata"].get("destinationPort")) for c in conns]
+    say(bool(mine), "旁路由自己的连接经过内核", "" if mine else str(brief))
+
+
 def scenario(kind, rp, bins, args):
     work = tempfile.mkdtemp(prefix="cbxgw-")
     print(f"\n=== {kind}，rp_filter={rp}，阻断规则={'有' if args.block else '无（反证：内核被杀后应当直连）'}")
     seen = lab_up(work, rp)
     gw = Gateway(block=args.block)
-    core = Core(kind, bins, work)
+    core = Core(kind, bins, work, args.filter)
     try:
         before, rules_before = sysctl_read("gw"), rules("gw")
         gw.on()
@@ -366,6 +423,8 @@ def scenario(kind, rp, bins, args):
         # 3. 设备连旁路由本机的服务；旁路由自己上网
         say(client("tcp", GW_IP, 2222) == f"tcp from {DEV_IP}", "设备连旁路由本机的服务", client("tcp", GW_IP, 2222))
         say(client("tcp", NET_IP, 7000, ns="gw") == f"tcp from {GW_IP}", "旁路由自己上网", client("tcp", NET_IP, 7000, ns="gw"))
+        own_traffic_uses_core()
+        other_network(seen, "内核在跑时")
         # 4. 内核被杀：新连接和原来的 UDP 都不通，主路由也看不到设备的地址
         mark = len(seen_since(seen, 0))
         core.p.kill()
@@ -379,6 +438,7 @@ def scenario(kind, rp, bins, args):
         say(not leaked, "主路由没有看到设备的地址（没有悄悄直连）", ",".join(leaked))
         route = sh("ip", "route", "get", NET_IP, ns="dev")
         say(f"via {GW_IP}" in route, "设备的路由仍经过旁路由（没被重定向带走）", route.splitlines()[0])
+        other_network(seen, "内核被杀后")
         # 5. 内核再起来：设备不用动
         if say(core.start(), "内核重新起来"):
             say(client("tcp", NET_IP, 7000) == f"tcp from {GW_IP}", "设备的 TCP 恢复", client("tcp", NET_IP, 7000))
@@ -413,6 +473,8 @@ def main():
     ap.add_argument("--kernels", required=True, help="放着 mihomo 和 sing-box 的目录")
     ap.add_argument("--only", choices=["mihomo", "sing-box"])
     ap.add_argument("--no-block", dest="block", action="store_false", help="不加阻断规则（反证用）")
+    ap.add_argument("--filter", choices=["exclude", "include", "none"], default="exclude",
+                    help="内核怎么限定网卡：exclude 排除没选中的（用这个）；include 会让本机自己的流量绕开内核，none 别的网络能用本机代理（两种反证）")
     ap.add_argument("--rp", type=int, nargs="*", default=[1, 2], help="旁路由上 rp_filter 的取值")
     ap.add_argument("--keep", action="store_true", help="不删命名空间和日志，方便查")
     args = ap.parse_args()
