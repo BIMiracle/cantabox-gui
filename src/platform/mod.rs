@@ -597,6 +597,7 @@ pub fn run_service(owner: String) -> Result<(), String> {
         owner,
         no_tun: false,
         dns: imp::dns_tool(),
+        gateway: imp::gateway(),
     })
     .map_err(|e| e.to_string())
 }
@@ -673,8 +674,13 @@ fn is_lan(name: &str, ip: Ipv4Addr) -> bool {
         && !VIRTUAL.iter().any(|v| name.starts_with(v))
 }
 
-#[cfg(unix)]
 pub fn lan_addrs() -> Vec<Ipv4Addr> {
+    lan_devs().into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// 有局域网地址的网卡和它的地址（一块网卡可以有几个）。旁路由时服务只对选定那块网卡开入口
+#[cfg(unix)]
+pub fn lan_devs() -> Vec<(String, Ipv4Addr)> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: 成功时 `list` 指向系统分配的链表，读完用 `freeifaddrs` 还掉，中途不留引用
@@ -697,7 +703,7 @@ pub fn lan_addrs() -> Vec<Ipv4Addr> {
             let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
             let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy();
             if is_lan(&name, ip) {
-                found.push(ip);
+                found.push((name.into_owned(), ip));
             }
         }
         libc::freeifaddrs(list);
@@ -705,17 +711,17 @@ pub fn lan_addrs() -> Vec<Ipv4Addr> {
     found
 }
 
-// ponytail: 按计算机名解析，拿不到网卡名，虚拟机网卡（Hyper-V、WSL）和 sing-box 的 TUN 会混进来，多显示、多监听几个
-// 别的设备连不上的地址；有人被误导、或者有地址查漏了，再换成 `GetAdaptersAddresses`
+// ponytail: 按计算机名解析，拿不到网卡名（都给空名字），虚拟机网卡（Hyper-V、WSL）和 sing-box 的 TUN 会混进来，
+// 多显示、多监听几个别的设备连不上的地址；有人被误导、或者有地址查漏了，再换成 `GetAdaptersAddresses`
 #[cfg(windows)]
-pub fn lan_addrs() -> Vec<Ipv4Addr> {
+pub fn lan_devs() -> Vec<(String, Ipv4Addr)> {
     use std::net::{IpAddr, ToSocketAddrs};
     let name = std::env::var("COMPUTERNAME").unwrap_or_default();
     let all = (name.as_str(), 0).to_socket_addrs();
     all.into_iter()
         .flatten()
         .filter_map(|a| match a.ip() {
-            IpAddr::V4(ip) if is_lan("", ip) => Some(ip),
+            IpAddr::V4(ip) if is_lan("", ip) => Some((String::new(), ip)),
             _ => None,
         })
         .collect()

@@ -525,6 +525,11 @@ pub fn dns_tool() -> Option<crate::service::sysdns::Run> {
     }))
 }
 
+/// 旁路由只做 Linux（计划取舍 7）
+pub fn gateway() -> Option<crate::service::gateway::Sys> {
+    None
+}
+
 /// plist 或服务目录在就算注册过（安装失败会留下空目录，见 `platform::registered`）。两处都是 root 建的、人人可读
 pub fn registered() -> bool {
     std::path::Path::new(SERVICE_PLIST).exists() || std::path::Path::new(SERVICE_DIR).exists()

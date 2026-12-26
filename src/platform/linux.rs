@@ -233,14 +233,24 @@ systemctl restart {unit_name}
     )
 }
 
-/// 以 root 执行的卸载脚本：停并停用服务、删单元、套接字与服务目录。别的东西（用户数据、日志）不碰
+/// 以 root 执行的卸载脚本：停并停用服务、删单元、套接字与服务目录。别的东西（用户数据、日志）不碰。
+/// 服务停的时候自己还原旁路由（SIGTERM，见 `service::run`）；被强杀的会留下阻断规则（`service::gateway`），
+/// 不删的话卸载后转发来的流量一直被挡着
 pub fn uninstall_script() -> String {
+    let drop_rule = |pref: &str| {
+        format!(
+            "ip -4 rule del pref {pref} 2>/dev/null || true; ip -6 rule del pref {pref} 2>/dev/null || true\n"
+        )
+    };
     format!(
         "systemctl disable --now {SERVICE_UNIT_NAME} 2>/dev/null || true\n\
+         {}{}\
          rm -f {} {}\n\
          systemctl daemon-reload\n\
          systemctl reset-failed {SERVICE_UNIT_NAME} 2>/dev/null || true\n\
          rm -rf {}\n",
+        drop_rule("9120"),
+        drop_rule("9121"),
         sh_quote(SERVICE_UNIT),
         sh_quote(SERVICE_SOCKET),
         sh_quote(SERVICE_DIR)
@@ -404,6 +414,38 @@ pub fn uninstall() -> Result<(), String> {
 // ponytail: TUN 下发往局域网 DNS 的查询在 Linux 上是否绕过 TUN 没验证过，要单独测（macOS 上会，见 `sysdns`）
 pub fn dns_tool() -> Option<crate::service::sysdns::Run> {
     None
+}
+
+/// root 跑外部命令时的 `PATH`：固定的系统目录，都是 root 所有，不来自调用方（服务起的进程环境都清空）
+pub const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// 旁路由要动的系统（`service::gateway`）
+pub fn gateway() -> Option<crate::service::gateway::Sys> {
+    Some(crate::service::gateway::Sys {
+        run: std::sync::Arc::new(system),
+        root: "/proc/sys".into(),
+    })
+}
+
+/// 跑 `ip`、`nft`、`iptables`：参数原样给程序、不经过 shell，环境清空（不然 `LANG` 会把要认的报错翻译掉）
+fn system(args: &[String]) -> Result<String, String> {
+    let (prog, rest) = args.split_first().ok_or("没有命令")?;
+    let o = std::process::Command::new(prog)
+        .args(rest)
+        .env_clear()
+        .env("PATH", SYSTEM_PATH)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| trf!("无法运行 {prog}：{e}", "Cannot run {prog}: {e}"))?;
+    if o.status.success() {
+        return Ok(String::from_utf8_lossy(&o.stdout).into_owned());
+    }
+    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    Err(if err.is_empty() {
+        trf!("{prog} 失败（{}）", "{prog} failed ({})", o.status)
+    } else {
+        err
+    })
 }
 
 /// 单元文件或服务目录在就算注册过（`platform::registered`）。两处都是 root 建的、人人可读
@@ -570,16 +612,63 @@ mod tests {
         }
     }
 
-    /// 以 root 跑 `rm -rf`：整段钉死，任何改动都要在这里显式改
+    /// 以 root 跑 `rm -rf`：整段钉死，任何改动都要在这里显式改。
+    /// 旁路由的阻断规则在服务停了之后删：服务收到 SIGTERM 会自己还原，被强杀的才会留下
     #[test]
     fn uninstall_script_is_pinned() {
         assert_eq!(
             uninstall_script(),
             "systemctl disable --now cantabox-gui.service 2>/dev/null || true\n\
+             ip -4 rule del pref 9120 2>/dev/null || true; ip -6 rule del pref 9120 2>/dev/null || true\n\
+             ip -4 rule del pref 9121 2>/dev/null || true; ip -6 rule del pref 9121 2>/dev/null || true\n\
              rm -f '/etc/systemd/system/cantabox-gui.service' '/run/cantabox-gui.sock'\n\
              systemctl daemon-reload\n\
              systemctl reset-failed cantabox-gui.service 2>/dev/null || true\n\
              rm -rf '/opt/cantabox'\n"
+        );
+    }
+
+    /// 真的用 sh 跑卸载脚本（`systemctl`、`ip`、`rm` 换成记录调用的桩）：没有 `ip` 命令、规则本来就没有都不让脚本失败，
+    /// 删规则在停服务之后
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_script_drops_gateway_rules_after_stopping() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (stubs, log) = (d.path().join("stubs"), d.path().join("calls.log"));
+        std::fs::create_dir(&stubs).unwrap();
+        let record = format!(
+            "echo \"$(basename \"$0\") $*\" >> {}",
+            sh_quote(&log.to_string_lossy())
+        );
+        for (name, exit) in [("systemctl", 0), ("rm", 0), ("ip", 2)] {
+            let f = stubs.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{record}\nexit {exit}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-ec", &uninstall_script()])
+            .env("PATH", format!("{}:/usr/bin:/bin", stubs.display()))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines[0], "systemctl disable --now cantabox-gui.service");
+        let ip: Vec<&str> = lines[1..5].to_vec();
+        assert_eq!(
+            ip,
+            [
+                "ip -4 rule del pref 9120",
+                "ip -6 rule del pref 9120",
+                "ip -4 rule del pref 9121",
+                "ip -6 rule del pref 9121"
+            ],
+            "{calls}"
         );
     }
 

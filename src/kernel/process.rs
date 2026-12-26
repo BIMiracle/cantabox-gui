@@ -19,9 +19,6 @@ pub struct Kernel {
     svc: Option<PathBuf>,
 }
 
-#[cfg(target_os = "linux")]
-const LINUX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
 /// 起内核的命令。`clean_env`：服务（root）用，不继承服务自己的环境，只给 `HOME`（3a 设计 §4.2）；
 /// 环境变量能改内核行为，例如 mihomo 的 `SAFE_PATHS` 会放宽“只能读写家目录”的限制（设计 §6 的报错原文）。
 pub(crate) fn kernel_command(
@@ -35,9 +32,9 @@ pub(crate) fn kernel_command(
     if clean_env {
         cmd.env_clear().env("HOME", home);
         // Linux：Go 的 exec.LookPath 在 PATH 为空时找不到 `ip`、`resolvectl` 等外部命令，TUN 配路由与 DNS 可能悄悄失败。
-        // 给固定的系统目录（都是 root 所有，不来自调用方；没单独验证过是否必需，3b 报告）
+        // 给固定的系统目录（没单独验证过是否必需，3b 报告）
         #[cfg(target_os = "linux")]
-        cmd.env("PATH", LINUX_PATH);
+        cmd.env("PATH", crate::platform::linux::SYSTEM_PATH);
         // Windows 上 Go 程序没有 SystemRoot 找不到系统库（winsock 等），清环境时必须留着它
         #[cfg(windows)]
         if let Some(root) = std::env::var_os("SystemRoot") {
@@ -197,9 +194,11 @@ impl Kernel {
             port: p.controller_port,
             secret: p.secret.clone(),
             en: crate::i18n::en(),
+            // ponytail: 托盘还不会开旁路由，总是 None；引擎接上设置后由调用方传进来
+            gateway: None,
         };
         match service::call(socket, &req)? {
-            Resp::Started { pid } => Ok(Kernel {
+            Resp::Started { pid, .. } => Ok(Kernel {
                 flavor: f,
                 api: Api {
                     port: p.controller_port,

@@ -1047,6 +1047,7 @@ pub fn run_service(owner: String) -> Result<(), String> {
         owner,
         no_tun: false,
         dns: None,
+        gateway: None,
     };
     scm::start(opts)
 }

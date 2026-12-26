@@ -300,6 +300,7 @@ mod tests {
                 port: free_port(),
                 secret: "s".into(),
                 en: false,
+                gateway: None,
             },
         );
         assert!(matches!(started, Ok(Resp::Started { .. })), "{started:?}");
