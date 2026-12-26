@@ -780,6 +780,9 @@ msgstr "Buttons such as “Import to Clash” on web pages. CantaBox asks before
 msgid "已由 CantaBox 打开"
 msgstr "Opened by CantaBox"
 
+msgid "取消关联"
+msgstr "Remove association"
+
 msgid "用 CantaBox 打开"
 msgstr "Open with CantaBox"
 

@@ -243,10 +243,12 @@ fn name(dir: &Path) -> io::Result<interprocess::local_socket::Name<'static>> {
     }
 }
 
-/// 数据目录进哈希：管道名里不能有反斜杠，长度也有限。托盘和窗口是同一个可执行文件，算出来一样
+/// 数据目录进哈希：管道名里不能有反斜杠，长度也有限。托盘和窗口是同一个可执行文件，算出来一样。
+/// 先统一写法：绿色版的目录从程序的路径来，再打开一次时大小写、短名可能和在跑的那个不一样
 fn pipe_name(user: &str, dir: &Path) -> String {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.into());
     let mut h = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(dir, &mut h);
+    std::hash::Hash::hash(&dir, &mut h);
     format!("cantabox-gui-{user}-{:016x}", std::hash::Hasher::finish(&h))
 }
 
@@ -520,6 +522,13 @@ mod tests {
         assert_ne!(
             a,
             pipe_name("v", Path::new(r"C:\Users\u\AppData\Roaming\cantabox-gui"))
+        );
+        // 同一个目录换种写法也是它：绿色版的目录从程序的路径来，怎么写取决于用户从哪打开
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("x")).unwrap();
+        assert_eq!(
+            pipe_name("u", d.path()),
+            pipe_name("u", &d.path().join("x").join(".."))
         );
         // 反斜杠不能出现在管道名里
         assert!(!a.contains(['\\', '/']), "{a}");

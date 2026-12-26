@@ -113,6 +113,13 @@ pub enum ServiceState {
     Unavailable,
 }
 
+impl ServiceState {
+    /// 这时开 TUN 要先装（重装）服务。别的用户的服务不能动，开 TUN 直接报错，见 `Engine::set_tun`
+    pub fn needs_install(self) -> bool {
+        !matches!(self, ServiceState::Ready | ServiceState::OtherUser)
+    }
+}
+
 /// 协议里的种类名，也是家目录名。托盘侧（`Kernel::spawn_in_service`）也用它，别在别处另写一份
 pub(crate) fn name(f: Flavor) -> &'static str {
     match f {

@@ -17,6 +17,7 @@ Write-Host '== 静默安装'
 Check ((Start-Process $setup -ArgumentList '/S' -Wait -PassThru).ExitCode -eq 0) '安装程序退出码'
 $files = 'cantabox-gui.exe', 'mihomo.exe', 'sing-box.exe', 'libcronet.dll', 'geo\geoip.metadb', 'geo\GeoSite.dat', 'geo\GeoIP.dat', 'geo\ASN.mmdb', 'LICENSE', 'THIRD-PARTY-RUST.txt'
 foreach ($f in $files + 'uninstall.exe') { Check (Test-Path (Join-Path $app $f)) "缺 $f" }
+Check (-not (Test-Path "$app\portable.txt")) '安装版带了绿色版的标记'
 
 # 打包出来的程序是图形子系统（2），否则开应用会带一个控制台窗口
 $bytes = [IO.File]::ReadAllBytes("$app\cantabox-gui.exe")
@@ -186,12 +187,31 @@ $app = Join-Path $portable 'CantaBox GUI'
 foreach ($f in $files) { Check (Test-Path (Join-Path $app $f)) "绿色版缺 $f" }
 # 应用靠卸载程序认是不是装的，带上了会去跑安装程序升级
 Check (-not (Test-Path "$app\uninstall.exe")) '绿色版带了卸载程序'
-# 换一个空的数据目录，前面装的那份播的种不算
+# 数据要在它自己的文件夹里，安装版用的地方一点都不碰
 $env:APPDATA = (New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'smoke\portable-data')).FullName
+$second = Join-Path $env:RUNNER_TEMP 'smoke\portable2'
+Copy-Item -Recurse $app $second
 Start-Process "$app\cantabox-gui.exe"
 Start-Sleep -Seconds 15
 Check (Running $app) '绿色版的窗口没起来'
-Check (Test-Path (Join-Path $env:APPDATA 'cantabox-gui\mihomo\geoip.metadb')) '绿色版的地理数据没有播种'
+Check (Test-Path "$app\data\mihomo\geoip.metadb") '绿色版的地理数据没有播种'
+Check (-not (Test-Path (Join-Path $env:APPDATA 'cantabox-gui'))) '绿色版写了 %APPDATA%'
+
+Write-Host '== 绿色版：起不来要弹框说明，不能一声不响地退出'
+# 弹着框的进程一直在，没有窗口进程
+function Refused($what) {
+  Start-Process "$second\cantabox-gui.exe"
+  Start-Sleep -Seconds 10
+  $ids = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$second\*" } | ForEach-Object { $_.ProcessId })
+  Check ($ids.Count -eq 1 -and -not (Running $second)) "$what：有 $($ids.Count) 个进程"
+  $ids | ForEach-Object { Stop-Process -Id $_ -Force }
+  Start-Sleep -Seconds 2
+}
+Refused '已经有一个在跑'
+Check (Running $app) '第二份把在跑的弄没了'
 Quit
+Remove-Item -Recurse -Force "$second\data"
+Set-Content "$second\data" '占着名字，建不了目录'
+Refused '数据目录写不了'
 if ($failed) { throw "冒烟失败 $($failed.Count) 处: $($failed -join '；')" }
 Write-Host '冒烟通过'

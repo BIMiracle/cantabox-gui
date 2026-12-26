@@ -5,6 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = crate::portable::data_dir() {
+        return dir;
+    }
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let base = if cfg!(target_os = "macos") {
         home().map(|h| h.join("Library/Application Support"))
