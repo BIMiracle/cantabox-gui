@@ -167,14 +167,20 @@ impl Server {
         }
     }
 
+    /// 服务在退出就报错（见 `Handle::close_gateway`）
+    fn not_closing(g: &GwState) -> Result<(), String> {
+        if g.closing {
+            return Err(tr!("TUN 服务正在退出", "The TUN service is shutting down").into());
+        }
+        Ok(())
+    }
+
     fn set_gateway(&self, dev: &str) -> Result<(), String> {
         let Some(sys) = &self.o.gateway else {
             return Err(no_gateway());
         };
         let g = self.gateway.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.closing {
-            return Err(tr!("TUN 服务正在退出", "The TUN service is shutting down").into());
-        }
+        Self::not_closing(&g)?;
         gateway::set(sys, &self.o.dir.join(GATEWAY_BACKUP), dev)
     }
 
@@ -282,9 +288,6 @@ impl Server {
             return Err(tr!("配置超过 16 MiB", "The config is larger than 16 MiB").into());
         }
         let mut body = harden(f, config, p)?;
-        if self.o.no_tun {
-            body = strip_tun(f, &body)?;
-        }
         let bin = self.o.bin_dir.join(f.exe());
         if !bin.is_file() {
             return Err(trf!("找不到内核 {}", "Core not found: {}", bin.display()));
@@ -304,6 +307,11 @@ impl Server {
                     "Cannot set permissions on the core directory: {e}"
                 )
             })?;
+        if self.o.no_tun {
+            // 去掉 tun 之前的那份留给测试看（旁路由的 `auto-redirect`、排除的网卡都在 tun 里）
+            let _ = write_private(&file(&home, f, "hardened"), body.as_bytes());
+            body = strip_tun(f, &body)?;
+        }
         let cand = file(&home, f, "candidate");
         write_private(&cand, body.as_bytes())
             .map_err(|e| trf!("无法写入配置：{e}", "Cannot write the config: {e}"))?;
@@ -321,6 +329,8 @@ impl Server {
         secret: &str,
         gateway: Option<&str>,
     ) -> Result<(u32, Option<String>), String> {
+        // 服务要退出了不再起内核：退出时先停内核再还原旁路由，之后起的没人停
+        Self::not_closing(&self.gateway.lock().unwrap_or_else(PoisonError::into_inner))?;
         let f = flavor_of(flavor)?;
         check_control(port, secret)?;
         let side = match gateway {
@@ -512,19 +522,25 @@ impl Handle {
         self.0.restore_gateway_logged();
     }
 
-    /// 服务要退出了（SIGTERM：`systemctl stop`、重装、卸载）：还原旁路由，之后不再打开。
-    /// 不拿内核那把锁：Start 可能正拿着它等自检。可以调不止一次
+    /// 服务要退出了（SIGTERM：`systemctl stop`、重装、卸载）：停掉内核再还原旁路由，之后不再起内核。
+    /// 不能先还原：还在起的 sing-box 随后会自己打开 `ip_forward`，记录和阻断规则却都没了。
+    /// 锁的次序同别处，先内核后旁路由：在旁路由那把锁下记下“在退出”就放开，再等内核那把（正在做的 Start
+    /// 做完；还没打开旁路由的看到“在退出”就不打开），停内核、等它退出，最后还原。可以调不止一次
     #[cfg(unix)]
     pub fn close_gateway(&self) {
         let s = &self.0;
-        let Some(sys) = &s.o.gateway else {
+        if s.o.gateway.is_none() {
             return;
-        };
-        let mut g = s.gateway.lock().unwrap_or_else(PoisonError::into_inner);
-        g.closing = true;
-        if let Err(e) = gateway::restore(sys, &s.o.dir.join(GATEWAY_BACKUP)) {
-            eprintln!("cantabox-gui service: 旁路由的系统开关没能还原：{e}");
         }
+        s.gateway
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closing = true;
+        let mut k = s.kernel.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut old) = k.take() {
+            old.kernel.stop();
+        }
+        s.restore_gateway_logged();
     }
 }
 
@@ -594,8 +610,8 @@ pub(crate) fn serve_each<S: Send + 'static>(
 #[cfg(unix)]
 pub fn run(o: Opts) -> io::Result<()> {
     let h = serve(o)?;
-    // 能作为旁路由的平台（Linux）：被 SIGTERM（`systemctl stop`、重装、`apt remove`）时先还原再退出。
-    // 被 SIGKILL 的接不住，卸载脚本另外删阻断规则
+    // 能作为旁路由的平台（Linux）：被 SIGTERM（`systemctl stop`、重装、`apt remove`）时停掉内核、还原，再退出。
+    // 被 SIGKILL 的接不住，卸载脚本另外收拾（`platform::linux::uninstall_script`）
     if h.0.o.gateway.is_some() {
         platform::on_exit(move || h.close_gateway());
     }
@@ -950,7 +966,120 @@ mod tests {
         ));
         assert!(e.contains("退出"), "{e}");
         assert!(!backup.exists() && fake.rules().is_empty());
+        // 不带旁路由的也不起：服务要退出了
+        let e = err(start(
+            &o.socket,
+            "mihomo",
+            &mihomo_cfg(port, SECRET, true),
+            port,
+        ));
+        assert!(e.contains("退出"), "{e}");
         assert!(!status(&o.socket).0);
+    }
+
+    /// SIGTERM 来时还有一次 Start 没做完（还在起的 sing-box 会自己打开 `ip_forward`）：等它做完、停掉内核、
+    /// 等内核退出，才还原。先还原的话内核随后又开了转发，记录和规则却都没了，设备就直连出去了
+    #[test]
+    fn closing_stops_the_core_before_restoring() {
+        let Some((_d, mut o)) = testing::start().map(|(_, o)| testing::opts(o.bin_dir)) else {
+            return;
+        };
+        let Lab {
+            fake,
+            seen,
+            port: now,
+        } = gateway_lab(&mut o);
+        let root = fake.root.clone();
+        let before = gateway::testing::tree(&root);
+        let backup = o.dir.join(GATEWAY_BACKUP);
+        let h = serve(o.clone()).unwrap();
+        let _stop = StopOnDrop(o.socket.clone());
+        let s = h.0.clone();
+
+        // 一次还在做的 Start：拿着内核那把锁
+        let mut k = s.kernel.lock().unwrap();
+        let port = free_port();
+        now.store(port, std::sync::atomic::Ordering::SeqCst);
+        let cfg = mihomo_cfg(port, SECRET, true);
+        s.start(&mut k, "mihomo", &cfg, port, SECRET, Some("eth0"))
+            .unwrap();
+        let closer = std::thread::spawn(move || h.close_gateway());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(backup.exists(), "Start 没做完不还原");
+        assert_eq!(gateway::testing::get(&root, "net/ipv4/ip_forward"), "1");
+        // 这时 Start 才走到打开旁路由：不再打开
+        let e = s
+            .start(&mut k, "mihomo", &cfg, port, SECRET, Some("eth0"))
+            .unwrap_err();
+        assert!(e.contains("退出"), "{e}");
+        seen.lock().unwrap().clear();
+        drop(k);
+        closer.join().unwrap();
+
+        assert!(!api(port).alive(), "内核停了");
+        assert!(!status(&o.socket).0);
+        assert_eq!(gateway::testing::tree(&root), before);
+        assert!(fake.rules().is_empty() && !backup.exists());
+        let dels: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(c, _)| c.contains(" rule del "))
+            .cloned()
+            .collect();
+        assert!(
+            !dels.is_empty() && dels.iter().all(|(_, up)| !up),
+            "内核停了才还原：{dels:?}"
+        );
+    }
+
+    /// Reload 沿用起内核时的旁路由：`auto-redirect` 和排除的网卡都在，不重算（新插的网卡由托盘重启内核时算），
+    /// 配置里写的不算
+    #[test]
+    fn reload_keeps_the_gateway() {
+        let Some((_d, mut o)) = testing::start().map(|(_, o)| testing::opts(o.bin_dir)) else {
+            return;
+        };
+        let Lab {
+            fake, port: now, ..
+        } = gateway_lab(&mut o);
+        serve(o.clone()).unwrap();
+        let _stop = StopOnDrop(o.socket.clone());
+        let port = free_port();
+        now.store(port, std::sync::atomic::Ordering::SeqCst);
+        let started = start_gw(
+            &o.socket,
+            &mihomo_cfg(port, SECRET, true),
+            port,
+            Some("eth0"),
+        );
+        assert!(matches!(started, Resp::Started { .. }), "{started:?}");
+        let hardened = o.dir.join("mihomo/hardened.yaml");
+        let tun = || -> serde_yaml_ng::Value {
+            let text = std::fs::read_to_string(&hardened).unwrap();
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).unwrap()["tun"].clone()
+        };
+        let want: serde_yaml_ng::Value = serde_yaml_ng::from_str("[wlan0]").unwrap();
+        assert_eq!(tun()["auto-redirect"], true);
+        assert_eq!(tun()["exclude-interface"], want);
+
+        gateway::testing::add_nic(&fake.root, "eth1", true);
+        std::fs::remove_file(&hardened).unwrap();
+        let sub =
+            "tun: {enable: true, auto-redirect: false, include-interface: [eth0]}\nproxies: []\n";
+        let r = call(
+            &o.socket,
+            &Req::Reload {
+                config: sub.into(),
+                en: false,
+            },
+        )
+        .unwrap();
+        assert!(matches!(r, Resp::Ok), "{r:?}");
+        assert_eq!(tun()["auto-redirect"], true);
+        assert_eq!(tun()["exclude-interface"], want);
+        assert!(tun().get("include-interface").is_none());
+        assert!(api(port).alive());
     }
 
     /// 有旁路由的记录时，托盘定时发的 Status 顺带核对阻断规则（最多 10 秒一次），被别人删掉的补上

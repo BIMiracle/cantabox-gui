@@ -428,22 +428,79 @@ pub fn gateway() -> Option<crate::service::gateway::Sys> {
     })
 }
 
-/// 跑 `ip`、`nft`、`iptables`：参数原样给程序、不经过 shell，环境清空（不然 `LANG` 会把要认的报错翻译掉）
 fn system(args: &[String]) -> Result<String, String> {
+    system_within(args, std::time::Duration::from_secs(5))
+}
+
+/// 跑 `ip`、`nft`、`iptables`：参数原样给程序、不经过 shell，环境清空（不然 `LANG` 会把要认的报错翻译掉）。
+/// 服务拿着锁跑它们：过了 `limit` 还没完（等内核里的锁挂住了）就杀掉、报错，不然之后所有请求都跟着卡住
+fn system_within(args: &[String], limit: std::time::Duration) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    /// 读到管道关上，经通道送回（`true` = 标准错误）。起不了线程就不读：输出多时程序会停住，由时限收拾
+    fn drain(
+        pipe: Option<impl Read + Send + 'static>,
+        err: bool,
+        tx: &mpsc::Sender<(bool, Vec<u8>)>,
+    ) {
+        let (Some(mut pipe), tx) = (pipe, tx.clone()) else {
+            return;
+        };
+        let _ = std::thread::Builder::new().spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send((err, buf));
+        });
+    }
     let (prog, rest) = args.split_first().ok_or("没有命令")?;
-    let o = std::process::Command::new(prog)
+    let mut child = Command::new(prog)
         .args(rest)
         .env_clear()
         .env("PATH", SYSTEM_PATH)
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| trf!("无法运行 {prog}：{e}", "Cannot run {prog}: {e}"))?;
-    if o.status.success() {
-        return Ok(String::from_utf8_lossy(&o.stdout).into_owned());
+    // 边跑边读：输出比管道缓冲大时（`nft list ruleset`），不读程序就停住
+    let (tx, rx) = mpsc::channel();
+    drain(child.stdout.take(), false, &tx);
+    drain(child.stderr.take(), true, &tx);
+    drop(tx);
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            r => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match r {
+                    Err(e) => trf!("无法等 {prog} 结束：{e}", "Cannot wait for {prog}: {e}"),
+                    _ => trf!(
+                        "{prog} 没有按时结束，已停掉",
+                        "{prog} did not finish in time and was stopped"
+                    ),
+                });
+            }
+        }
+    };
+    // 程序退了管道就关了；它要是留下了还开着管道的子进程，最多再等一会儿，不一直等
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let wait = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_secs(1));
+    while let Ok((is_err, buf)) = rx.recv_timeout(wait) {
+        *if is_err { &mut err } else { &mut out } = buf;
     }
-    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&out).into_owned());
+    }
+    let err = String::from_utf8_lossy(&err).trim().to_string();
     Err(if err.is_empty() {
-        trf!("{prog} 失败（{}）", "{prog} failed ({})", o.status)
+        trf!("{prog} 失败（{}）", "{prog} failed ({})", status)
     } else {
         err
     })
@@ -671,6 +728,30 @@ mod tests {
             ],
             "{calls}"
         );
+    }
+
+    /// 服务拿着锁跑这些命令：挂住的（`ip`、`nft` 等着内核里的锁）过了时限就杀掉、报错，不能卡住之后所有请求。
+    /// 输出比管道缓冲大也不能卡住
+    #[cfg(unix)]
+    #[test]
+    fn system_gives_up_on_a_stuck_command() {
+        use std::time::{Duration, Instant};
+        let run = |args: &[&str], limit: u64| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            system_within(&args, Duration::from_millis(limit))
+        };
+        let t = Instant::now();
+        let e = run(&["sleep", "5"], 300).unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert!(e.contains("sleep"), "{e}");
+        assert_eq!(run(&["echo", "hi"], 5000).unwrap(), "hi\n");
+        assert_eq!(
+            run(&["sh", "-c", "echo oops >&2; exit 3"], 5000).unwrap_err(),
+            "oops"
+        );
+        let big = run(&["sh", "-c", "yes | head -c 300000"], 5000).unwrap();
+        assert_eq!(big.len(), 300000);
+        assert!(run(&["no-such-program-x"], 5000).is_err());
     }
 
     #[test]
