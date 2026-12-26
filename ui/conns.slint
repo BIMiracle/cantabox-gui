@@ -251,7 +251,7 @@ export component ConnsPage inherits VerticalLayout {
         spacing: 12px;
         SearchBox {
             horizontal-stretch: 1;
-            placeholder: @tr("筛选主机、规则或节点");
+            placeholder: @tr("筛选主机、程序、规则或节点");
             label: @tr("筛选连接");
             text <=> Bridge.conns-filter;
             edited => { Bridge.conns-changed(); }

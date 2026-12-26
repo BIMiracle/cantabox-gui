@@ -183,7 +183,7 @@ pub fn usable_target(name: &str) -> bool {
 }
 
 /// U+2028/2029 在 YAML 里算换行
-fn unprintable(c: char) -> bool {
+pub fn unprintable(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 

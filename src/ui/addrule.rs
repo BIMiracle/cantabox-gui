@@ -1,4 +1,5 @@
 //! 连接页“加规则”的小表单（第七阶段设计 §3.2）。那一行怎么写由 `overlay` 定，写文件、应用都在托盘。
+use super::conns::Key;
 use super::notice::{self, Action, Shown};
 use super::{Link, STATE, act_then, ask, live, model, reload};
 use crate::config::overlay::{Match, rule_line};
@@ -34,15 +35,7 @@ fn open(b: &crate::Bridge<'_>, id: &str) {
     b.set_rule_target(targets[0].as_str().into());
     let targets: Vec<SharedString> = targets.into_iter().map(Into::into).collect();
     b.set_rule_targets(ModelRc::new(VecModel::from(targets)));
-    // 有域名按域名，没有就按 IP；两样都写不出的只能按程序
-    b.set_rule_kind(match (&*conn.key.domain, &*conn.key.ip) {
-        ("", "") => 3,
-        ("", _) => 2,
-        _ => 0,
-    });
-    b.set_rule_domain(conn.key.domain.into());
-    b.set_rule_ip(conn.key.ip.into());
-    b.set_rule_process(conn.key.process.into());
+    fill(b, conn.key);
     b.set_rule_error("".into());
     b.set_rule_busy(false);
     b.set_rule_conn(id.into());
@@ -52,6 +45,18 @@ fn open(b: &crate::Bridge<'_>, id: &str) {
     }));
     preview(b);
     b.set_rule_open(true);
+}
+
+/// 按这条连接写得出的填表单。有域名默认按域名，没有就按 IP，两样都没有只能按程序
+fn fill(b: &crate::Bridge<'_>, key: Key) {
+    b.set_rule_kind(match (&*key.domain, &*key.ip) {
+        ("", "") => 3,
+        ("", _) => 2,
+        _ => 0,
+    });
+    b.set_rule_domain(key.domain.into());
+    b.set_rule_ip(key.ip.into());
+    b.set_rule_process(key.process.into());
 }
 
 /// 表单现在填的
@@ -168,6 +173,39 @@ mod tests {
     use crate::ui::tests::on_screen;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    /// 默认选这条连接写得出的里面最常用的那种；选“此程序”时填进规则的是程序名
+    #[test]
+    fn the_form_picks_what_the_connection_has() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            FORM.set(Some(Form {
+                sub: "甲".into(),
+                conn: None,
+            }));
+            b.set_rule_target("PROXY".into());
+            let key = |domain: &str, ip: &str| Key {
+                domain: domain.into(),
+                ip: ip.into(),
+                process: "curl".into(),
+            };
+            let picked = || filled(&b).map(|r| (r.kind, r.value)).unwrap();
+            for (domain, ip, kind, value) in [
+                ("a.example", "1.2.3.4", Match::Domain, "a.example"),
+                ("a.example", "", Match::Domain, "a.example"),
+                ("", "1.2.3.4", Match::Ip, "1.2.3.4"),
+                ("", "", Match::Process, "curl"),
+            ] {
+                fill(&b, key(domain, ip));
+                assert_eq!(picked(), (kind, value.into()), "{domain} {ip}");
+            }
+            // 有域名时自己点“此程序”（界面上第四个）
+            fill(&b, key("a.example", ""));
+            b.set_rule_kind(3);
+            assert_eq!(picked(), (Match::Process, "curl".into()));
+            close(&b);
+        });
+    }
 
     /// 加好了：提示条上能撤销，不按时间消失；撤不了的说原因
     #[test]

@@ -68,8 +68,8 @@ msgstr "Core status unknown"
 msgid "内核未运行"
 msgstr "Core not running"
 
-msgid "筛选主机、规则或节点"
-msgstr "Filter by host, rule or node"
+msgid "筛选主机、程序、规则或节点"
+msgstr "Filter by host, program, rule or node"
 
 msgid "筛选连接"
 msgstr "Filter connections"

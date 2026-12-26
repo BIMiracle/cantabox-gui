@@ -634,10 +634,6 @@ pub fn build_singbox(
     })?;
     let mut out = sanitize_singbox(&v)?;
 
-    // 连接页要说是哪个程序；缺省只在有进程类规则时才查。调 `route_rules` 是为了把 `route` 整理成对象
-    route_rules(&mut out);
-    out["route"]["find_process"] = true.into();
-
     // 沿用订阅里的入站 tag，让按 `inbound` 匹配的路由与 DNS 规则继续生效
     let inbounds = v.get("inbounds").and_then(J::as_array);
     let tag_of = |kinds: &[&str]| {
@@ -694,6 +690,15 @@ pub fn build_singbox(
     }
     out.insert("inbounds".into(), J::Array(list));
     reject_endpoint_inbound(&mut out);
+    // 连接页要说是哪个程序；缺省只在有进程类规则时才查。没写的补上；形状不对的原样留着，让自检拒掉、
+    // 保住旧配置，换成空的等于把订阅的路由丢了还照样加载
+    let route = out.entry("route").or_insert(J::Null);
+    if route.is_null() {
+        *route = json!({});
+    }
+    if let Some(route) = route.as_object_mut() {
+        route.insert("find_process".into(), true.into());
+    }
     // log.output 会写任意文件，不沿用；级别见 `apply_settings` 里的 `log-level`
     out.insert("log".into(), json!({"level": "warn", "timestamp": true}));
 
@@ -1161,17 +1166,23 @@ mod tests {
             let out = built(&format!("{mode}proxies: []"), &Settings::default());
             assert_eq!(out["find-process-mode"], want, "{mode}");
         }
-        for (route, rules) in [
-            ("", json!([])),
-            (r#""route": null,"#, json!([])),
+        for (route, want) in [
+            ("", json!({"find_process": true})),
+            (r#""route": null,"#, json!({"find_process": true})),
             (
                 r#""route": {"rules": [{"outbound": "d"}]},"#,
-                json!([{"outbound": "d"}]),
+                json!({"rules": [{"outbound": "d"}], "find_process": true}),
+            ),
+            // 形状不对的原样交给内核自检去拒，保住旧配置，不能换成空的照样加载
+            (r#""route": "x","#, json!("x")),
+            (r#""route": [],"#, json!([])),
+            (
+                r#""route": {"rules": "x"},"#,
+                json!({"rules": "x", "find_process": true}),
             ),
         ] {
             let out = sb(&format!(r#"{{{route} "outbounds": []}}"#));
-            assert_eq!(out["route"]["find_process"], true, "{route}");
-            assert_eq!(out["route"]["rules"], rules, "{route}");
+            assert_eq!(out["route"], want, "{route}");
         }
     }
 
@@ -2088,6 +2099,7 @@ mod tests {
         ] {
             let out = sb_tun(&format!(r#"{{{route} "outbounds": []}}"#));
             assert_eq!(out["route"]["auto_detect_interface"], true, "{route}");
+            assert_eq!(out["route"]["find_process"], true, "{route}");
             assert_eq!(
                 out["route"]["rules"],
                 json!([{"port": 53, "action": "hijack-dns"}]),
