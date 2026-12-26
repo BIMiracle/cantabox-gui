@@ -23,6 +23,8 @@ const SECRET_KEYS: &[&str] = &[
     "cookie",
     "username",
     "short-id",
+    // ssr 多用户时是“编号:密码”
+    "protocol-param",
     // mKCP 的混淆口令
     "seed",
 ];
@@ -101,6 +103,8 @@ mod tests {
             "  - {name: o, type: openvpn, tls-crypt: S18, tls-crypt-v2: S19, tls-auth: S30}\n",
             "  - {name: m, type: vmess, mkcp-opts: {seed: S31}, tlsmirror-opts: {primary-key: S32}}\n",
             "  - {name: x, type: ss, local_private_key: S33, New-Token-Name: S34}\n",
+            // ssr 多用户时这里是“编号:密码”
+            "  - {name: r, type: ssr, protocol-param: S38}\n",
             "authentication: ['u:S12']\n",
             "secret: S13\n",
             "proxy-providers:\n",
@@ -110,7 +114,7 @@ mod tests {
             "  - MATCH,DIRECT\n",
         ))
         .unwrap();
-        for n in (1..=19).chain(30..=37) {
+        for n in (1..=19).chain(30..=38) {
             let secret = format!("S{n:02}");
             assert!(!y.contains(&secret), "{secret} 没遮住：\n{y}");
         }

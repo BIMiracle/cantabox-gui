@@ -66,7 +66,20 @@ pub fn text(body: &str) -> Option<String> {
 /// 有以链接开头的行，整份又不是别的东西。网页、Clash 或 sing-box 的配置里也可能有这样一行
 /// （说明文字、多行字符串），当链接列表拆就把人家的内容换掉了
 fn is_list(t: &str) -> bool {
-    t.lines().any(|l| scheme(l).is_some()) && !t.trim_start().starts_with('<') && !is_config(t)
+    entries(t).any(|l| scheme(l).is_some()) && !t.trim_start().starts_with('<') && !is_config(t)
+}
+
+/// 一份列表里的各条。多行的原样按行分，节点名里可以有 `tg://…`；整段只有一行的多半是粘进
+/// 单行输入框的，用 `pieces` 拆
+fn entries(text: &str) -> impl Iterator<Item = &str> {
+    let text = text.trim();
+    let one = !text.contains('\n');
+    let lines = (!one).then(|| text.lines().map(str::trim));
+    let pasted = one.then(|| pieces(text));
+    lines
+        .into_iter()
+        .flatten()
+        .chain(pasted.into_iter().flatten())
 }
 
 fn is_config(t: &str) -> bool {
@@ -93,7 +106,7 @@ pub fn convert(text: &str) -> Result<Converted, String> {
     ]
     .map(|name| (name.to_string(), 2))
     .into();
-    for line in text.lines().flat_map(pieces) {
+    for line in entries(text) {
         let Some((hint, mut node)) = scheme(line).and_then(|(s, rest)| parse(s, rest)) else {
             // `STATUS=…` 这类说明行不算
             skipped += u32::from(line.contains("://"));
@@ -170,21 +183,24 @@ pub fn convert(text: &str) -> Result<Converted, String> {
     })
 }
 
-/// 输入框把粘贴的换行换成空格，几条链接会挤在一行。整行当一条的话，后面那条（带着口令）会进前一个
-/// 节点的名称：空白后面又是一条链接的，从那里断开。认不得的协议也断；网址不断，节点名里常有官网地址
+/// 单行输入框把粘贴的换行换成空格，几条链接会挤在一行。整行当一条的话，后面的内容会进前一条：口令、
+/// 令牌进了节点名称，或者并进最后一个参数。空白后面又是一条链接的，从那里断开，认不得的协议也断。
+/// 网址要看情况，节点名里常有官网地址：这一段还没到 `#名称`，或者网址带查询串（令牌常在那里）才断
+// ponytail: 名称后面跟着的网址，令牌写在路径里的分不出来，会留在名称里；要躲开就一行一条
 fn pieces(line: &str) -> impl Iterator<Item = &str> {
-    let starts_link = |word: &str| {
-        word.split_once("://").is_some_and(|(s, _)| {
+    // `named`：这一段里出现过 `#`。记着它，不回头扫：单行的正文也可能是面板给的，回扫是平方级
+    let (mut cuts, mut at, mut named) = (vec![0], 0, false);
+    for word in line.split_inclusive(char::is_whitespace) {
+        let starts_link = word.split_once("://").is_some_and(|(s, _)| {
             let scheme = |b: u8| b.is_ascii_alphanumeric() || b"+.-".contains(&b);
             let web = s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https");
-            !s.is_empty() && s.bytes().all(scheme) && !web
-        })
-    };
-    let (mut cuts, mut at) = (vec![0], 0);
-    for word in line.split_inclusive(char::is_whitespace) {
-        if at > 0 && starts_link(word) {
+            !s.is_empty() && s.bytes().all(scheme) && (!web || !named || word.contains('?'))
+        });
+        if at > 0 && starts_link {
             cuts.push(at);
+            named = false;
         }
+        named |= word.contains('#');
         at += word.len();
     }
     cuts.push(line.len());
@@ -1089,28 +1105,83 @@ mod tests {
         }
     }
 
-    /// 输入框把粘贴的换行换成空格。整行当一条的话，后面那条（带着口令）会进第一个节点的名称
+    fn names_and_skipped(body: &str) -> (Vec<String>, u32) {
+        let c = convert(&text(body).unwrap_or_else(|| panic!("认不出是链接：{body}"))).unwrap();
+        let v = yaml(&c.yaml);
+        let names = v["proxies"].as_sequence().unwrap().iter();
+        let names = names.map(|p| p["name"].as_str().unwrap().to_string());
+        (names.collect(), c.skipped)
+    }
+
+    /// 输入框把粘贴的换行换成空格。整行当一条的话，后面的内容会进前一条：口令、令牌进了节点名称
     #[test]
     fn links_pasted_on_one_line() {
-        let one = |name: &str| format!("ss://{}@a.example:8388#{name}", b64(b"aes-128-gcm:pw"));
-        let line = format!(
-            "{}  {}\tmierus://u:pw@a.example",
-            one("香港 01"),
-            one("官网 https://a.example")
+        let ss = |tail: &str| format!("ss://{}@a.example:8388{tail}", b64(b"aes-128-gcm:pw"));
+        for (line, names, skipped) in [
+            (
+                format!(
+                    "{}  {}\tmierus://u:pw@a.example",
+                    ss("#香港 01"),
+                    ss("#官网 https://a.example")
+                ),
+                // 节点名里的官网地址不是又一条链接
+                &["香港 01", "官网 https://a.example"][..],
+                1,
+            ),
+            // 开头不是认得的链接
+            (format!("mierus://u:pw@a.example {}", ss("#a")), &["a"], 1),
+            (format!("STATUS=x {}\r\n", ss("#a")), &["a"], 0),
+            (
+                format!("https://panel.example/help {}", ss("#a")),
+                &["a"],
+                1,
+            ),
+            // 带查询串的网址可能带着令牌
+            (
+                format!(
+                    "{} https://sub.example/api?token=SECRET {}",
+                    ss("#A"),
+                    ss("#B")
+                ),
+                &["A", "B"],
+                1,
+            ),
+            // 没写名称的后面跟网址
+            (
+                format!("{} https://a.example", ss("")),
+                &["a.example:8388"],
+                1,
+            ),
+        ] {
+            let want = (names.iter().map(|n| n.to_string()).collect(), skipped);
+            assert_eq!(names_and_skipped(&line), want, "{line}");
+        }
+        // 网址不能并进最后一个参数
+        let line = "trojan://pw@a.example:443?sni=s.example https://a.example";
+        let c = convert(&text(line).unwrap()).unwrap();
+        assert_eq!(yaml(&c.yaml)["proxies"][0]["sni"], "s.example");
+        assert_eq!(c.only.as_deref(), Some("a.example:443"));
+    }
+
+    /// 多行的列表一行一条：节点名里有什么都原样
+    #[test]
+    fn names_in_a_list_are_not_split() {
+        let ss = |tail: &str| format!("ss://{}@a.example:8388{tail}", b64(b"aes-128-gcm:pw"));
+        let list = format!(
+            "{}\n{}\n",
+            ss("#群 tg://resolve?domain=abc"),
+            ss("#官网 https://a.example/?ref=1 ss://不是链接")
         );
-        let c = convert(&text(&line).unwrap()).unwrap();
-        let v = yaml(&c.yaml);
-        let names: Vec<_> = v["proxies"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .map(|p| p["name"].as_str().unwrap())
-            .collect();
-        // 节点名里的官网地址不是又一条链接
-        assert_eq!(names, ["香港 01", "官网 https://a.example"]);
-        assert_eq!((c.skipped, c.only), (1, None));
-        let c = convert(&one("香港 01")).unwrap();
-        assert_eq!(c.only.as_deref(), Some("香港 01"));
+        let names = [
+            "群 tg://resolve?domain=abc",
+            "官网 https://a.example/?ref=1 ss://不是链接",
+        ];
+        for body in [list.clone(), b64(list.as_bytes())] {
+            assert_eq!(
+                names_and_skipped(&body),
+                (names.map(String::from).into(), 0)
+            );
+        }
     }
 
     #[test]
