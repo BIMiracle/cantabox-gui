@@ -9,12 +9,11 @@ use crate::kernel::{self, Flavor, Kernel};
 use crate::platform;
 use crate::store::write_private;
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Stream, prelude::*};
-use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 请求行上限（设计 §4.2）：root 进程不能被同用户程序灌爆内存
 const LINE_LIMIT: u64 = 64 << 20;
@@ -25,28 +24,31 @@ const DNS_BACKUP: &str = "dns.json";
 /// 旁路由改过的系统开关的原值，放服务目录里
 const GATEWAY_BACKUP: &str = "gateway.json";
 
-/// （局域网入口听哪些地址，本机是不是不止一块局域网网卡）。旁路由时只听选定那块网卡的：
-/// 别的网卡多半接着外网，开出去就是没有密码的代理。都是服务自己查的，不信调用方
-fn lan_params(devs: &[(String, Ipv4Addr)], gateway: Option<&str>) -> (Vec<Ipv4Addr>, bool) {
-    let lan = devs
-        .iter()
+/// 局域网入口听哪些地址。旁路由时只听选定那块网卡的：别的网卡多半接着外网，开出去就是没有密码的代理。
+/// 都是服务自己查的，不信调用方
+fn lan_addrs(devs: &[(String, Ipv4Addr)], gateway: Option<&str>) -> Vec<Ipv4Addr> {
+    devs.iter()
         .filter(|(n, _)| gateway.is_none_or(|g| n == g))
         .map(|(_, ip)| *ip)
-        .collect();
-    let nics: BTreeSet<&str> = devs.iter().map(|(n, _)| n.as_str()).collect();
-    (lan, nics.len() > 1)
+        .collect()
+}
+
+/// 旁路由：选定的网卡，和内核不接管的别的网卡（起内核时按当时的网卡算，见 `gateway::others`）
+#[derive(Clone)]
+struct Side {
+    dev: String,
+    others: Vec<String>,
 }
 
 /// 起内核、重载用的参数：控制接口是服务自己的，其余是服务查到的
-fn params(port: u16, secret: String, gateway: Option<&str>) -> RunParams {
-    let (lan, multi_nic) = lan_params(&platform::lan_devs(), gateway);
+fn params(port: u16, secret: String, gateway: Option<&Side>) -> RunParams {
     RunParams {
         controller_port: port,
         secret,
-        lan,
+        lan: lan_addrs(&platform::lan_devs(), gateway.map(|g| g.dev.as_str())),
         no_ipv6: platform::no_ipv6(),
         gateway: gateway.is_some(),
-        multi_nic,
+        other_nics: gateway.map(|g| g.others.clone()).unwrap_or_default(),
     }
 }
 
@@ -95,17 +97,25 @@ struct Server {
     o: Opts,
     /// 服务只管一个内核（设计 §4.2）；这把锁也让请求串行处理
     kernel: Mutex<Option<Running>>,
-    /// 改旁路由的系统开关时拿着：服务被 SIGTERM 时不等内核那把锁（Start 可能正拿着它等自检），只等这一把。
-    /// 里面是“服务在退出”，之后不再打开
-    gateway: Mutex<bool>,
+    /// 改旁路由的系统开关时拿着。要两把锁时先拿内核那把
+    gateway: Mutex<GwState>,
+}
+
+#[derive(Default)]
+struct GwState {
+    /// 服务在退出：之后不再打开旁路由、不再起内核
+    closing: bool,
+    /// 上次核对阻断规则的时候（见 `check_gateway`）
+    checked: Option<Instant>,
 }
 
 struct Running {
     kernel: Kernel,
     /// 对外的控制端口（过滤代理在听）。内核自己的端口和密钥在 `kernel.api` 里，不出服务
     port: u16,
-    /// 旁路由的网卡。重载时沿用：配置要按同样的样子清洗，不然 `auto-redirect` 被去掉
-    gateway: Option<String>,
+    /// 旁路由。重载时沿用：配置要按同样的样子清洗，不然 `auto-redirect` 被去掉；排除的网卡也不重算，
+    /// 变了的话 mihomo 重载时会重建 TUN
+    gateway: Option<Side>,
     /// 丢掉 `Running` 时停止监听
     _guard: Guard,
 }
@@ -116,6 +126,23 @@ fn no_gateway() -> String {
         "Only Linux can act as a side router"
     )
     .into()
+}
+
+fn status_of(k: Option<&Running>) -> Resp {
+    match k {
+        Some(r) => Resp::Status {
+            running: true,
+            flavor: Some(name(r.kernel.flavor).into()),
+            pid: r.kernel.pid(),
+            port: r.port,
+        },
+        None => Resp::Status {
+            running: false,
+            flavor: None,
+            pid: 0,
+            port: 0,
+        },
+    }
 }
 
 /// 内核用的控制密钥。失败要返回错误而不是 panic
@@ -144,8 +171,8 @@ impl Server {
         let Some(sys) = &self.o.gateway else {
             return Err(no_gateway());
         };
-        let closing = self.gateway.lock().unwrap_or_else(PoisonError::into_inner);
-        if *closing {
+        let g = self.gateway.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.closing {
             return Err(tr!("TUN 服务正在退出", "The TUN service is shutting down").into());
         }
         gateway::set(sys, &self.o.dir.join(GATEWAY_BACKUP), dev)
@@ -164,6 +191,23 @@ impl Server {
     fn restore_gateway_logged(&self) {
         if let Err(e) = self.restore_gateway() {
             eprintln!("cantabox-gui service: 旁路由的系统开关没能还原：{e}");
+        }
+    }
+
+    /// 旁路由开着时补上被别人删掉的阻断规则（见 `gateway::ensure`）。托盘每隔几秒发一次 Status，
+    /// 借它来查，最多 10 秒一次：每次要跑两条 `ip`。失败只记日志
+    fn check_gateway(&self) {
+        const EVERY: Duration = Duration::from_secs(10);
+        let Some(sys) = &self.o.gateway else {
+            return;
+        };
+        let mut g = self.gateway.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.closing || g.checked.is_some_and(|t| t.elapsed() < EVERY) {
+            return;
+        }
+        g.checked = Some(Instant::now());
+        if let Err(e) = gateway::ensure(sys, &self.o.dir.join(GATEWAY_BACKUP)) {
+            eprintln!("cantabox-gui service: 旁路由的阻断规则没能补上：{e}");
         }
     }
 
@@ -218,20 +262,10 @@ impl Server {
                 Resp::Ok
             }
             // Hello 上面已返回
-            Req::Status | Req::Hello => match k.as_ref() {
-                Some(r) => Resp::Status {
-                    running: true,
-                    flavor: Some(name(r.kernel.flavor).into()),
-                    pid: r.kernel.pid(),
-                    port: r.port,
-                },
-                None => Resp::Status {
-                    running: false,
-                    flavor: None,
-                    pid: 0,
-                    port: 0,
-                },
-            },
+            Req::Status | Req::Hello => {
+                self.check_gateway();
+                status_of(k.as_ref())
+            }
         }
     }
 
@@ -289,11 +323,19 @@ impl Server {
     ) -> Result<(u32, Option<String>), String> {
         let f = flavor_of(flavor)?;
         check_control(port, secret)?;
-        if let Some(dev) = gateway {
-            let sys = self.o.gateway.as_ref().ok_or_else(no_gateway)?;
-            gateway::check_dev(&sys.root, dev)?;
-        }
-        let p = params(kernel::free_port(), private_secret()?, gateway);
+        let side = match gateway {
+            Some(dev) => {
+                let sys = self.o.gateway.as_ref().ok_or_else(no_gateway)?;
+                gateway::check_dev(&sys.root, dev)?;
+                // ponytail: 起来以后新插的网卡不在排除清单里，由托盘的看护在网卡变了时重启内核（任务 17）
+                Some(Side {
+                    dev: dev.into(),
+                    others: gateway::others(sys, dev),
+                })
+            }
+            None => None,
+        };
+        let p = params(kernel::free_port(), private_secret()?, side.as_ref());
         let (bin, home, cand) = self.prepare(f, config, &p)?;
         // 自检过了、停旧的之前打开：先挡后开转发，换内核的这一段转发来的流量落在阻断规则上
         if let Some(dev) = gateway {
@@ -336,7 +378,7 @@ impl Server {
         *k = Some(Running {
             kernel: new,
             port,
-            gateway: gateway.map(String::from),
+            gateway: side,
             _guard: guard,
         });
         let note = match gateway {
@@ -370,7 +412,7 @@ impl Server {
             .into());
         }
         // 控制接口、旁路由沿用在跑的内核的，配置里写的不算
-        let p = params(k.api.port, k.api.secret.clone(), r.gateway.as_deref());
+        let p = params(k.api.port, k.api.secret.clone(), r.gateway.as_ref());
         let (_, home, cand) = self.prepare(Flavor::Mihomo, config, &p)?;
         // 服务自己对本机控制接口发重载，路径在它自己的家目录里（设计 §4.2）
         k.api.reload(&cand)?;
@@ -478,8 +520,8 @@ impl Handle {
         let Some(sys) = &s.o.gateway else {
             return;
         };
-        let mut closing = s.gateway.lock().unwrap_or_else(PoisonError::into_inner);
-        *closing = true;
+        let mut g = s.gateway.lock().unwrap_or_else(PoisonError::into_inner);
+        g.closing = true;
         if let Err(e) = gateway::restore(sys, &s.o.dir.join(GATEWAY_BACKUP)) {
             eprintln!("cantabox-gui service: 旁路由的系统开关没能还原：{e}");
         }
@@ -511,7 +553,7 @@ pub fn serve(o: Opts) -> io::Result<Handle> {
     let s = Arc::new(Server {
         o,
         kernel: Mutex::new(None),
-        gateway: Mutex::new(false),
+        gateway: Mutex::default(),
     });
     let handle = Handle(s.clone());
     // 重启、重装、服务被杀时内核没走正常停止，这里补还原
@@ -723,6 +765,7 @@ mod tests {
                 s.lock().unwrap().push((args.join(" "), up));
                 inner(args)
             }),
+            nics: gateway::testing::nics_dir(&root),
             root,
         });
         Lab { fake, seen, port }
@@ -754,9 +797,10 @@ mod tests {
                 port,
             )
         };
+        // 改了东西的 `ip` 命令（`rule show` 只是查）
         let ip = |seen: &[(String, bool)]| -> Vec<(String, bool)> {
             seen.iter()
-                .filter(|(c, _)| c.starts_with("ip "))
+                .filter(|(c, _)| c.starts_with("ip ") && !c.ends_with(" rule show"))
                 .cloned()
                 .collect()
         };
@@ -909,9 +953,38 @@ mod tests {
         assert!(!status(&o.socket).0);
     }
 
-    /// 旁路由时局域网入口只开在选定的网卡上，网卡数由服务自己数
+    /// 有旁路由的记录时，托盘定时发的 Status 顺带核对阻断规则（最多 10 秒一次），被别人删掉的补上
     #[test]
-    fn lan_params_follow_the_chosen_nic() {
+    fn status_puts_back_rules_someone_removed() {
+        let (_d, mut o) = testing::opts(PathBuf::from("/nonexistent"));
+        let fake = gateway_lab(&mut o).fake;
+        let sys = o.gateway.clone().unwrap();
+        let backup = o.dir.join(GATEWAY_BACKUP);
+        let h = serve(o.clone()).unwrap();
+        let due = || h.0.gateway.lock().unwrap().checked = None;
+        status(&o.socket);
+        assert!(fake.log().is_empty(), "没有记录不跑命令");
+
+        gateway::set(&sys, &backup, "eth0").unwrap();
+        let full = fake.rules();
+        fake.rules.lock().unwrap().clear();
+        due();
+        status(&o.socket);
+        assert_eq!(fake.rules(), full, "补上了");
+
+        // 10 秒之内不再查
+        fake.rules.lock().unwrap().clear();
+        fake.log.lock().unwrap().clear();
+        status(&o.socket);
+        assert!(fake.rules().is_empty() && fake.log().is_empty());
+        due();
+        status(&o.socket);
+        assert_eq!(fake.rules(), full);
+    }
+
+    /// 旁路由时局域网入口只开在选定的网卡上
+    #[test]
+    fn lan_addrs_follow_the_chosen_nic() {
         let ip = |s: &str| s.parse::<std::net::Ipv4Addr>().unwrap();
         let devs: Vec<(String, std::net::Ipv4Addr)> = [
             ("eth0", "192.168.1.5"),
@@ -921,16 +994,15 @@ mod tests {
         .map(|(n, a)| (n.to_string(), ip(a)))
         .into();
         assert_eq!(
-            lan_params(&devs, None),
-            (devs.iter().map(|d| d.1).collect(), true)
+            lan_addrs(&devs, None),
+            devs.iter().map(|d| d.1).collect::<Vec<_>>()
         );
         assert_eq!(
-            lan_params(&devs, Some("eth0")),
-            (vec![ip("192.168.1.5"), ip("192.168.1.6")], true)
+            lan_addrs(&devs, Some("eth0")),
+            [ip("192.168.1.5"), ip("192.168.1.6")]
         );
-        assert_eq!(lan_params(&devs, Some("eth1")), (vec![], true));
-        assert!(!lan_params(&devs[..2], Some("eth0")).1, "一块网卡两个地址");
-        assert_eq!(lan_params(&[], None), (vec![], false));
+        assert!(lan_addrs(&devs, Some("eth1")).is_empty());
+        assert!(lan_addrs(&[], None).is_empty());
     }
 
     #[test]

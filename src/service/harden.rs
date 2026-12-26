@@ -13,7 +13,6 @@ use crate::config::{
 use crate::kernel::Flavor;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::Value;
-use std::net::Ipv4Addr;
 use std::path::{Component, Path};
 
 /// 控制端口与三个入口端口必须 ≥ 1024：root 能绑特权端口（设计 §4.2）
@@ -37,22 +36,13 @@ pub fn check_control(port: u16, secret: &str) -> Result<(), String> {
 }
 
 /// 服务端强制覆盖（设计 §5）：删字段、强制监听面、校验端口与路径、tun/入站按白名单重建。
-/// `p` 全由服务自己定：控制接口是服务与内核约定的，局域网地址、网卡数、IPv6 是服务自己查到的，旁路由按请求给，
+/// `p` 全由服务自己定：控制接口是服务与内核约定的，局域网地址、网卡、IPv6 是服务自己查到的，旁路由按请求给，
 /// 配置里写的一律不算。
 pub fn harden(f: Flavor, config: &str, p: &RunParams) -> Result<String, String> {
     check_control(p.controller_port, &p.secret)?;
-    let (port, secret) = (p.controller_port, p.secret.as_str());
     match f {
-        Flavor::Mihomo => mihomo(config, port, secret, &p.lan, p.gateway),
-        // sing-box 的入口只能整个听 0.0.0.0：旁路由的机器另有网卡时（多半接着外网）只听本机，同 `build_singbox`
-        Flavor::SingBox => singbox(
-            config,
-            port,
-            secret,
-            p.no_ipv6,
-            p.gateway,
-            !(p.gateway && p.multi_nic),
-        ),
+        Flavor::Mihomo => mihomo(config, p),
+        Flavor::SingBox => singbox(config, p),
     }
 }
 
@@ -66,13 +56,8 @@ fn path_inside(p: &str) -> bool {
 
 // ponytail: 字段清单来自 macOS 实测，Linux/Windows 只按文档补了 `iptables`、`external-controller-pipe`（见 `STRIPPED`），
 // 没在这两个平台上实测过有没有别的会写文件或监听的键；升级路径：对着内核文档与源码再过一遍
-fn mihomo(
-    config: &str,
-    port: u16,
-    secret: &str,
-    addrs: &[Ipv4Addr],
-    gateway: bool,
-) -> Result<String, String> {
+fn mihomo(config: &str, p: &RunParams) -> Result<String, String> {
+    let (port, secret) = (p.controller_port, p.secret.as_str());
     check_size(config)?;
     let mut v: Value = serde_yaml_ng::from_str(config).map_err(|e| {
         trf!(
@@ -135,7 +120,7 @@ fn mihomo(
     // 只有开着的 tun 才按白名单留下；harden 自己不会把 TUN 打开
     match m.get("tun").and_then(Value::as_mapping) {
         Some(t) if t.get("enable") == Some(&Value::Bool(true)) => {
-            let t = clean_tun(t, gateway);
+            let t = clean_tun(t, p.side_router());
             m.insert("tun".into(), t.into());
         }
         _ => {
@@ -145,7 +130,7 @@ fn mihomo(
 
     // 局域网开关是用户的选择，只收布尔值；听在哪由服务写
     let lan = m.get("allow-lan") == Some(&Value::Bool(true));
-    set_listen(m, lan, addrs);
+    set_listen(m, lan, &p.lan);
     m.insert(
         "external-controller".into(),
         format!("127.0.0.1:{port}").into(),
@@ -154,14 +139,10 @@ fn mihomo(
     to_mihomo(&v)
 }
 
-fn singbox(
-    config: &str,
-    port: u16,
-    secret: &str,
-    no_ipv6: bool,
-    gateway: bool,
-    lan_ok: bool,
-) -> Result<String, String> {
+fn singbox(config: &str, p: &RunParams) -> Result<String, String> {
+    let (port, secret) = (p.controller_port, p.secret.as_str());
+    // 入口只能整个听 0.0.0.0：旁路由时只听本机，同 `build_singbox`
+    let lan_ok = !p.gateway;
     let v: J = serde_json::from_str(config).map_err(|e| {
         trf!(
             "配置不是合法 JSON：{e}",
@@ -194,7 +175,7 @@ fn singbox(
         }
         seen.push(kind);
         let mut o = match kind {
-            "tun" => match clean_tun_inbound(i, no_ipv6, gateway) {
+            "tun" => match clean_tun_inbound(i, p.no_ipv6, p.side_router()) {
                 J::Object(o) => o,
                 _ => Map::new(), // clean_tun_inbound 总返回对象
             },
@@ -268,6 +249,7 @@ mod tests {
     use crate::store::Settings;
     use serde_json::{Value as J, json};
     use serde_yaml_ng::Value;
+    use std::net::Ipv4Addr;
 
     const PORT: u16 = 12345;
     const SECRET: &str = "sek";
@@ -816,7 +798,7 @@ proxies: []
     fn gw(on: bool) -> RunParams {
         RunParams {
             gateway: on,
-            multi_nic: on,
+            other_nics: vec!["ppp0".into(), "wlan0".into()],
             ..params()
         }
     }
@@ -860,8 +842,7 @@ proxies: []
             }
             let params = || RunParams {
                 gateway,
-                multi_nic: gateway,
-                ..params()
+                ..gw(gateway)
             };
             let s = Settings {
                 tun,
@@ -934,27 +915,45 @@ proxies: []
         // 没开 TUN 的，请求说是旁路由也不替它开
         assert!(m("proxies: []", true).is_null());
         assert!(s("{}", true).is_null());
+
+        // 内核只接管选定的网卡：排除清单是服务算的，配置里写的（排除、只接管哪些）都不算
+        let others = serde_json::to_value(gw(true).other_nics).unwrap();
+        let config = "tun: {enable: true, include-interface: [eth0], exclude-interface: [eth9]}";
+        for gateway in [false, true] {
+            let t = serde_json::to_value(m(config, gateway)).unwrap();
+            assert!(t.get("include-interface").is_none(), "{t}");
+            assert_eq!(
+                t.get("exclude-interface"),
+                gateway.then_some(&others),
+                "{t}"
+            );
+        }
+        let config = r#"{"inbounds": [{"type": "tun", "include_interface": ["eth0"], "exclude_interface": "eth9"}]}"#;
+        for gateway in [false, true] {
+            let t = s(config, gateway);
+            assert!(t.get("include_interface").is_none(), "{t}");
+            assert_eq!(
+                t.get("exclude_interface"),
+                gateway.then_some(&others),
+                "{t}"
+            );
+        }
     }
 
-    /// 旁路由的机器另有网卡时 sing-box 的入口只听本机（它只能整个听 0.0.0.0，别的网卡多半接着外网）。
-    /// 网卡数是服务自己数的，配置里写的听哪不算
+    /// 旁路由时 sing-box 的入口只听本机：它只能整个听 0.0.0.0，拨号、VPN、容器的网卡一样够得着。
+    /// 也不能绑在选定的网卡上（`bind_interface` 是 `SO_BINDTODEVICE`）：本机自己连 127.0.0.1 走的是 `lo`，会被拒。
+    /// 配置里写的听哪不算
     #[test]
     fn gateway_keeps_singbox_entries_off_other_nics() {
-        let config =
-            r#"{"inbounds": [{"type": "mixed", "listen": "0.0.0.0", "listen_port": 7890}]}"#;
-        for (gateway, multi_nic, want) in [
-            (false, false, LAN_V4),
-            (false, true, LAN_V4),
-            (true, false, LAN_V4),
-            (true, true, LOOPBACK),
-        ] {
-            let p = RunParams {
-                gateway,
-                multi_nic,
-                ..params()
-            };
-            let out: J = serde_json::from_str(&harden(SingBox, config, &p).unwrap()).unwrap();
-            assert_eq!(out["inbounds"][0]["listen"], want, "{gateway} {multi_nic}");
+        let config = r#"{"inbounds": [{"type": "mixed", "listen": "0.0.0.0", "listen_port": 7890, "bind_interface": "eth0"}]}"#;
+        for (gateway, want) in [(false, LAN_V4), (true, LOOPBACK)] {
+            let out: J =
+                serde_json::from_str(&harden(SingBox, config, &gw(gateway)).unwrap()).unwrap();
+            assert_eq!(
+                out["inbounds"][0],
+                json!({"type": "mixed", "listen": want, "listen_port": 7890}),
+                "{gateway}"
+            );
         }
     }
 

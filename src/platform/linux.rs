@@ -424,6 +424,7 @@ pub fn gateway() -> Option<crate::service::gateway::Sys> {
     Some(crate::service::gateway::Sys {
         run: std::sync::Arc::new(system),
         root: "/proc/sys".into(),
+        nics: "/sys/class/net".into(),
     })
 }
 

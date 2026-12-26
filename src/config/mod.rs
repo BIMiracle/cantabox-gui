@@ -24,8 +24,15 @@ pub struct RunParams {
     pub no_ipv6: bool,
     /// 作为旁路由（只有 Linux）：开着 TUN 时内核还要接管别的设备转发来的流量
     pub gateway: bool,
-    /// 本机不止一块局域网网卡。旁路由时 sing-box 只能整个改听本机（见 `build_singbox`）
-    pub multi_nic: bool,
+    /// 旁路由时内核不接管的网卡（选定的以外，见 `service::gateway::exclude`）
+    pub other_nics: Vec<String>,
+}
+
+impl RunParams {
+    /// 旁路由时是内核不接管的网卡，不是旁路由是 None（`clean_tun`、`clean_tun_inbound` 用）
+    pub(crate) fn side_router(&self) -> Option<&[String]> {
+        self.gateway.then_some(&self.other_nics[..])
+    }
 }
 
 /// 订阅不得带进来的字段：额外监听端口与入站、外部界面目录、Unix 控制套接字、本机代理认证等
@@ -580,12 +587,12 @@ pub(crate) fn reject_endpoint_inbound(out: &mut Map<String, J>) {
 
 /// sing-box `tun` 入站的白名单（设计 §4.4、§5）：订阅是不可信内容，`auto_redirect` 会装 nftables 规则、
 /// `platform`、`set_system_proxy`、`interface_name` 等会改系统设置或网卡名，一律丢掉。
-/// `auto_redirect` 只在 `gateway`（旁路由）时由我们写上。
+/// `auto_redirect` 只在 `gateway`（旁路由）时由我们写上，连同不接管的网卡 `exclude_interface`（见 `clean_tun`）。
 /// 托盘生成配置与服务 `harden` 都调它。`tag` 由调用方定（要沿用订阅里的，让按 `inbound` 匹配的规则继续生效）。
 /// `stack` 缺省 `system`：与 mihomo 一侧的取值一致（phase1 报告）。
 /// `address` 里 IPv4、IPv6 缺哪个补哪个：sing-box 只给网卡上有地址的那种加路由，缺了就全部直连。
 /// `no_ipv6` 见 `RunParams`，那时订阅写的 IPv6 地址也去掉，不然内核起不来
-pub(crate) fn clean_tun_inbound(i: &J, no_ipv6: bool, gateway: bool) -> J {
+pub(crate) fn clean_tun_inbound(i: &J, no_ipv6: bool, gateway: Option<&[String]>) -> J {
     const KEPT: &[&str] = &[
         "address",
         "mtu",
@@ -620,8 +627,12 @@ pub(crate) fn clean_tun_inbound(i: &J, no_ipv6: bool, gateway: bool) -> J {
     out.entry("stack").or_insert_with(|| "system".into());
     out.insert("type".into(), "tun".into());
     out.insert("auto_route".into(), true.into());
-    if gateway {
+    if let Some(others) = gateway {
         out.insert("auto_redirect".into(), true.into());
+        // 同 `clean_tun`
+        if !others.is_empty() {
+            out.insert("exclude_interface".into(), others.into());
+        }
     }
     J::Object(out)
 }
@@ -664,8 +675,12 @@ pub fn build_singbox(
         .chain(tun_tag)
         .map(String::from)
         .collect();
-    // sing-box 的入口只能整个听 `0.0.0.0`。旁路由的机器另有网卡时（多半接着外网）那样会开出没有密码的代理
-    let lan = s.allow_lan && !(r.gateway && r.multi_nic);
+    // sing-box 的入口只能整个听 `0.0.0.0`：旁路由的机器上拨号的公网、VPN、容器的网卡也够得着，等于开出没有密码的
+    // 代理，所以只听本机。不能绑在选定的网卡上（`bind_interface` 是 `SO_BINDTODEVICE`）：本机自己连 127.0.0.1
+    // 走的是 `lo`，会被拒，窗口的测试页、系统代理就用不了了
+    // ponytail: 旁路由时 sing-box 订阅没有局域网入口（设备走网关就行）。要的话另开一个绑在 `lo` 上的 127.0.0.1
+    // 入站，再开一个绑在选定网卡上的 0.0.0.0 入站，两个绑了不同网卡的才不冲突
+    let lan = s.allow_lan && !r.gateway;
     let listen = if lan { LAN_V4 } else { LOOPBACK };
     let mut list = Vec::new();
     for (kind, tag, port) in [
@@ -686,7 +701,7 @@ pub fn build_singbox(
     if let Some(tag) = tun_tag {
         // 订阅的 tun 入站只沿用白名单字段
         let sub_tun = inbounds.and_then(|a| a.iter().find(|i| i["type"] == "tun"));
-        let mut tun = clean_tun_inbound(sub_tun.unwrap_or(&J::Null), r.no_ipv6, r.gateway);
+        let mut tun = clean_tun_inbound(sub_tun.unwrap_or(&J::Null), r.no_ipv6, r.side_router());
         tun["tag"] = tag.into();
         list.push(tun);
         let rules = route_rules(&mut out);
@@ -760,7 +775,10 @@ pub fn wants_tun(f: Flavor, body: &str) -> bool {
 /// `stack` 缺省 `system`、`dns-hijack` 缺省 `["any:53"]`：都是第一阶段实测用的（phase1 报告）；
 /// 没有 dns-hijack，缺省的 fake-ip DNS 收不到应用的查询。订阅明确写了（含空列表 = 不劫持）就照用；
 /// 旁路由例外：别的设备把这台机器当 DNS 用，“不劫持”不能照办。
-pub(crate) fn clean_tun(t: &Mapping, gateway: bool) -> Mapping {
+/// `gateway` 是旁路由时内核不接管的网卡（`RunParams::side_router`），写进 `exclude-interface`：
+/// 不然别的网卡那边的设备也能经 `auto-redirect` 和 DNS 劫持用上这台机器的代理。`include-interface` 不在白名单里，
+/// 永远不写：它让本机自己的流量绕开内核（虚拟机上实测，`scripts/test-gateway.py --filter include`）
+pub(crate) fn clean_tun(t: &Mapping, gateway: Option<&[String]>) -> Mapping {
     const KEPT: &[&str] = &[
         "stack",
         "mtu",
@@ -777,14 +795,21 @@ pub(crate) fn clean_tun(t: &Mapping, gateway: bool) -> Mapping {
     }
     out.entry("stack".into()).or_insert("system".into());
     let none = |v: &Value| v.is_null() || v.as_sequence().is_some_and(Vec::is_empty);
-    if out.get("dns-hijack").is_none_or(|v| gateway && none(v)) {
+    if out
+        .get("dns-hijack")
+        .is_none_or(|v| gateway.is_some() && none(v))
+    {
         out.insert("dns-hijack".into(), Value::Sequence(vec!["any:53".into()]));
     }
     for k in ["enable", "auto-route", "auto-detect-interface"] {
         out.insert(k.into(), true.into());
     }
-    if gateway {
+    if let Some(others) = gateway {
         out.insert("auto-redirect".into(), true.into());
+        if !others.is_empty() {
+            let list = others.iter().map(|n| Value::from(n.as_str())).collect();
+            out.insert("exclude-interface".into(), Value::Sequence(list));
+        }
     }
     out
 }
@@ -1046,7 +1071,7 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
             m.get("tun")
                 .and_then(Value::as_mapping)
                 .unwrap_or(&Mapping::new()),
-            r.gateway,
+            r.side_router(),
         );
         m.insert("tun".into(), t.into());
         // 订阅关了 `ipv6`，内核连 TUN 的 IPv6 都不接管，直接连 IPv6 地址的程序就走真实地址出去了。
@@ -1481,7 +1506,7 @@ mod tests {
                     json!({"type": "socks", "tag": "socks-in", "listen": listen, "listen_port": 7892}),
                 ];
                 if tun {
-                    let mut t = clean_tun_inbound(&J::Null, false, false);
+                    let mut t = clean_tun_inbound(&J::Null, false, None);
                     t["tag"] = "tun-in".into();
                     want.push(t);
                 }
@@ -1978,7 +2003,7 @@ mod tests {
     #[test]
     fn clean_tun_dns_hijack_default_only_when_absent() {
         let tun = |y: &str| -> Mapping { serde_yaml_ng::from_str(y).unwrap() };
-        let hijack = |y: &str| clean_tun(&tun(y), false)["dns-hijack"].clone();
+        let hijack = |y: &str| clean_tun(&tun(y), None)["dns-hijack"].clone();
         let seq = |y: &str| -> Value { serde_yaml_ng::from_str(y).unwrap() };
         assert_eq!(hijack("{}"), seq(r#"["any:53"]"#), "缺省劫持 any:53");
         assert_eq!(
@@ -1992,8 +2017,8 @@ mod tests {
         );
         // 服务端 harden 会对已清洗过的配置再调一次
         for y in ["{}", "{dns-hijack: []}", "{stack: gvisor, mtu: 1400}"] {
-            let once = clean_tun(&tun(y), false);
-            assert_eq!(clean_tun(&once, false), once, "{y}");
+            let once = clean_tun(&tun(y), None);
+            assert_eq!(clean_tun(&once, None), once, "{y}");
         }
     }
 
@@ -2314,33 +2339,61 @@ mod tests {
     }
 
     /// 局域网和旁路由都开着时只对选定网卡开入口。mihomo 按调用处筛好的地址逐个监听；sing-box 只能听
-    /// `0.0.0.0`，有别的网卡（多半接着外网）时改成只听本机，免得开出没有密码的代理
+    /// `0.0.0.0`，就只听本机：数出来只有一块局域网网卡也不行，拨号、VPN、容器的网卡不算局域网网卡，却一样够得着
     #[test]
     fn gateway_keeps_entries_off_other_nics() {
         let s = with(true, 0, 0);
         let p = RunParams {
             gateway: true,
-            multi_nic: true,
             lan: vec![Ipv4Addr::new(192, 168, 1, 5)],
             ..params()
         };
         let out = build("proxies: []", &s, &p).unwrap();
         assert_eq!(lan_listens(&out), p.lan.iter().copied().collect());
 
-        for (gateway, multi_nic, want) in [
-            (false, false, LAN_V4),
-            (false, true, LAN_V4),
-            (true, false, LAN_V4),
-            (true, true, LOOPBACK),
-        ] {
+        for (gateway, want) in [(false, LAN_V4), (true, LOOPBACK)] {
             let p = RunParams {
                 gateway,
-                multi_nic,
                 ..params()
             };
             let out = build_singbox(r#"{"outbounds": []}"#, &s, &p, "c").unwrap();
             let out: J = serde_json::from_str(&out).unwrap();
-            assert_eq!(out["inbounds"][0]["listen"], want, "{gateway} {multi_nic}");
+            assert_eq!(out["inbounds"][0]["listen"], want, "{gateway}");
+        }
+    }
+
+    /// 旁路由时内核只接管选定的网卡：别的（服务按现有网卡算好的）列进排除清单，订阅写的排除清单不算。
+    /// 只接管哪些（`include-interface`）会让本机自己的流量绕开内核（虚拟机上实测），任何时候都不能出现
+    #[test]
+    fn gateway_excludes_the_other_nics() {
+        let sub = "tun: {include-interface: [eth0], exclude-interface: [eth9]}\nproxies: []";
+        let sub_sb = r#"{"inbounds": [{"type": "tun", "include_interface": ["eth0"], "exclude_interface": ["eth9"]}], "outbounds": []}"#;
+        let two = || vec!["ppp0".to_string(), "wlan0".into()];
+        for (gateway, others, want) in [
+            (false, two(), None),
+            (true, vec![], None),
+            (true, two(), Some(two())),
+        ] {
+            let p = RunParams {
+                gateway,
+                other_nics: others,
+                ..params()
+            };
+            let list = |v: Option<&Value>| {
+                v.map(|v| serde_yaml_ng::from_value::<Vec<String>>(v.clone()).unwrap())
+            };
+            let out = parse(&build(sub, &tun_on(), &p).unwrap()).unwrap();
+            assert_eq!(list(out["tun"].get("include-interface")), None);
+            assert_eq!(list(out["tun"].get("exclude-interface")), want, "{gateway}");
+
+            let out = build_singbox(sub_sb, &tun_on(), &p, "c").unwrap();
+            let t = &serde_json::from_str::<J>(&out).unwrap()["inbounds"][1];
+            assert_eq!(t["type"], "tun");
+            assert!(t.get("include_interface").is_none(), "{t}");
+            let got = t
+                .get("exclude_interface")
+                .map(|v| serde_json::from_value::<Vec<String>>(v.clone()).unwrap());
+            assert_eq!(got, want, "{gateway}");
         }
     }
 
@@ -2365,7 +2418,7 @@ mod tests {
             "route_address": ["1.0.0.0/8"], "route_exclude_address": ["2.0.0.0/8"],
             "strict_route": true
         });
-        let c = clean_tun_inbound(&dirty, false, false);
+        let c = clean_tun_inbound(&dirty, false, None);
         assert_eq!(
             c,
             json!({
@@ -2379,15 +2432,15 @@ mod tests {
         // 缺省值；非对象输入也不 panic
         for empty in [json!({}), J::Null, json!("x")] {
             assert_eq!(
-                clean_tun_inbound(&empty, false, false),
+                clean_tun_inbound(&empty, false, None),
                 json!({"type": "tun", "auto_route": true,
                     "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"], "stack": "system"})
             );
         }
         // 服务端 harden 会对已清洗过的配置再调一次
         for x in [dirty, json!({}), json!({"stack": "mixed"})] {
-            let once = clean_tun_inbound(&x, false, false);
-            assert_eq!(clean_tun_inbound(&once, false, false), once);
+            let once = clean_tun_inbound(&x, false, None);
+            assert_eq!(clean_tun_inbound(&once, false, None), once);
         }
     }
 
