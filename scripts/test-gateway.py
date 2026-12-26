@@ -294,6 +294,7 @@ dns:
 tun:
   enable: true
   stack: system
+  device: cbxtun
   auto-route: true
   auto-redirect: true
   auto-detect-interface: true
@@ -310,7 +311,8 @@ def singbox_config(filt="exclude"):
         "log": {"level": "warn"},
         "dns": {"servers": [{"type": "hosts", "tag": "h", "predefined": {"echo.test": "203.0.113.9"}}], "final": "h"},
         "inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-                      "auto_route": True, "auto_redirect": True, "stack": "system", **tun}],
+                      "auto_route": True, "auto_redirect": True, "stack": "system",
+                      "interface_name": "cbxtun", **tun}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"auto_detect_interface": True, "final": "direct", "rules": [{"port": 53, "action": "hijack-dns"}]},
         "experimental": {"clash_api": {"external_controller": f"{CTL[0]}:{CTL[1]}", "secret": CTL[2]}},
