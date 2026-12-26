@@ -234,26 +234,46 @@ systemctl restart {unit_name}
 }
 
 /// 以 root 执行的卸载脚本：停并停用服务、删单元、套接字与服务目录。别的东西（用户数据、日志）不碰。
-/// 服务停的时候自己还原旁路由（SIGTERM，见 `service::run`）；被强杀的会留下阻断规则（`service::gateway`），
-/// 不删的话卸载后转发来的流量一直被挡着
+/// 服务停的时候自己停内核、还原旁路由（SIGTERM，见 `service::run`）。被强杀的会留下记录、阻断规则和打开着的转发
+/// （`service::gateway`）：规则不删的话卸载后转发来的流量一直被挡着，只删规则的话这台机器成了开着转发、却不再挡的路由。
+/// 所以记录是这次开机的、原来没在转发，就先把转发关回去（两族各看各的）再删规则；关不回去、或者看不懂记录，
+/// 规则留着（挡着是安全的一侧，重启就没了）。记录是 `serde_json` 写的紧凑格式，按字面找字段。
+/// 别的开关（`rp_filter`、`accept_ra` 等）不管：跟转发来的流量出不出得去无关，重启就回到原样
 pub fn uninstall_script() -> String {
+    uninstall_script_in(SERVICE_DIR, SERVICE_UNIT, SERVICE_SOCKET, "/proc/sys")
+}
+
+/// `uninstall_script` 的路径可替换版：测试把它们指到临时位置，真的跑一遍脚本
+fn uninstall_script_in(service_dir: &str, unit: &str, socket: &str, proc_sys: &str) -> String {
     let drop_rule = |pref: &str| {
         format!(
-            "ip -4 rule del pref {pref} 2>/dev/null || true; ip -6 rule del pref {pref} 2>/dev/null || true\n"
+            "  ip -4 rule del pref {pref} 2>/dev/null || true; ip -6 rule del pref {pref} 2>/dev/null || true\n"
         )
     };
+    let q = |s: &str| sh_quote(s);
     format!(
-        "systemctl disable --now {SERVICE_UNIT_NAME} 2>/dev/null || true\n\
-         {}{}\
-         rm -f {} {}\n\
-         systemctl daemon-reload\n\
-         systemctl reset-failed {SERVICE_UNIT_NAME} 2>/dev/null || true\n\
-         rm -rf {}\n",
-        drop_rule("9120"),
-        drop_rule("9121"),
-        sh_quote(SERVICE_UNIT),
-        sh_quote(SERVICE_SOCKET),
-        sh_quote(SERVICE_DIR)
+        r#"systemctl disable --now {SERVICE_UNIT_NAME} 2>/dev/null || true
+g={record}; keep=
+if [ -f "$g" ] && grep -qF "\"boot\":\"$(cat {boot} 2>/dev/null)\"" "$g"; then
+  grep -qF '"ipv4/ip_forward":"1"' "$g" || {{ grep -qF '"ipv4/ip_forward":"0"' "$g" && echo 0 > {v4}; }} || keep=1
+  if grep -qF '"ipv6/conf/all/forwarding":"0"' "$g"; then echo 0 > {v6} || keep=1; fi
+fi
+if [ -z "$keep" ]; then
+{rules9120}{rules9121}fi
+rm -f {unit} {socket}
+systemctl daemon-reload
+systemctl reset-failed {SERVICE_UNIT_NAME} 2>/dev/null || true
+rm -rf {dir}
+"#,
+        record = q(&format!("{service_dir}/gateway.json")),
+        boot = q(&format!("{proc_sys}/kernel/random/boot_id")),
+        v4 = q(&format!("{proc_sys}/net/ipv4/ip_forward")),
+        v6 = q(&format!("{proc_sys}/net/ipv6/conf/all/forwarding")),
+        rules9120 = drop_rule("9120"),
+        rules9121 = drop_rule("9121"),
+        unit = q(unit),
+        socket = q(socket),
+        dir = q(service_dir),
     )
 }
 
@@ -670,64 +690,190 @@ mod tests {
         }
     }
 
-    /// 以 root 跑 `rm -rf`：整段钉死，任何改动都要在这里显式改。
-    /// 旁路由的阻断规则在服务停了之后删：服务收到 SIGTERM 会自己还原，被强杀的才会留下
+    /// 以 root 跑 `rm -rf`、写 `/proc/sys`：整段钉死，任何改动都要在这里显式改。
+    /// 旁路由的收拾在服务停了之后：服务收到 SIGTERM 会自己还原，被强杀的才会留下
     #[test]
     fn uninstall_script_is_pinned() {
         assert_eq!(
             uninstall_script(),
-            "systemctl disable --now cantabox-gui.service 2>/dev/null || true\n\
-             ip -4 rule del pref 9120 2>/dev/null || true; ip -6 rule del pref 9120 2>/dev/null || true\n\
-             ip -4 rule del pref 9121 2>/dev/null || true; ip -6 rule del pref 9121 2>/dev/null || true\n\
-             rm -f '/etc/systemd/system/cantabox-gui.service' '/run/cantabox-gui.sock'\n\
-             systemctl daemon-reload\n\
-             systemctl reset-failed cantabox-gui.service 2>/dev/null || true\n\
-             rm -rf '/opt/cantabox'\n"
+            r#"systemctl disable --now cantabox-gui.service 2>/dev/null || true
+g='/opt/cantabox/gateway.json'; keep=
+if [ -f "$g" ] && grep -qF "\"boot\":\"$(cat '/proc/sys/kernel/random/boot_id' 2>/dev/null)\"" "$g"; then
+  grep -qF '"ipv4/ip_forward":"1"' "$g" || { grep -qF '"ipv4/ip_forward":"0"' "$g" && echo 0 > '/proc/sys/net/ipv4/ip_forward'; } || keep=1
+  if grep -qF '"ipv6/conf/all/forwarding":"0"' "$g"; then echo 0 > '/proc/sys/net/ipv6/conf/all/forwarding' || keep=1; fi
+fi
+if [ -z "$keep" ]; then
+  ip -4 rule del pref 9120 2>/dev/null || true; ip -6 rule del pref 9120 2>/dev/null || true
+  ip -4 rule del pref 9121 2>/dev/null || true; ip -6 rule del pref 9121 2>/dev/null || true
+fi
+rm -f '/etc/systemd/system/cantabox-gui.service' '/run/cantabox-gui.sock'
+systemctl daemon-reload
+systemctl reset-failed cantabox-gui.service 2>/dev/null || true
+rm -rf '/opt/cantabox'
+"#
         );
     }
 
-    /// 真的用 sh 跑卸载脚本（`systemctl`、`ip`、`rm` 换成记录调用的桩）：没有 `ip` 命令、规则本来就没有都不让脚本失败，
-    /// 删规则在停服务之后
+    /// 真的用 sh 跑卸载脚本，路径都指到临时目录（`systemctl`、`ip` 换成记录调用的桩，`ip` 记下当时的 `ip_forward`）。
+    /// 服务被强杀才会走到这里：记录还在、是这次开机的，原来没在转发就先把转发关回去再删规则；关不回去就留着规则
+    /// （挡着是安全的一侧）。记录是 `gateway::set` 真写出来的：脚本按字面找里面的字段
     #[cfg(unix)]
     #[test]
-    fn uninstall_script_drops_gateway_rules_after_stopping() {
+    fn uninstall_script_turns_forwarding_back_off_before_dropping_rules() {
+        use crate::service::gateway::{self, testing::*};
         use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
-        let (stubs, log) = (d.path().join("stubs"), d.path().join("calls.log"));
-        std::fs::create_dir(&stubs).unwrap();
-        let record = format!(
-            "echo \"$(basename \"$0\") $*\" >> {}",
-            sh_quote(&log.to_string_lossy())
-        );
-        for (name, exit) in [("systemctl", 0), ("rm", 0), ("ip", 2)] {
+        const DELS: [&str; 4] = [
+            "ip -4 rule del pref 9120",
+            "ip -6 rule del pref 9120",
+            "ip -4 rule del pref 9121",
+            "ip -6 rule del pref 9121",
+        ];
+        /// 原来两族在不在转发；有没有记录（`gateway::set` 写的）；之后再动一下；规则该不该留着；跑完两族的值
+        /// （`None` = 不是文件了，不看）
+        struct Case {
+            was: (&'static str, &'static str),
+            record: bool,
+            then: fn(&Path, &Path),
+            keep: bool,
+            after: (Option<&'static str>, &'static str),
+        }
+        let nothing: fn(&Path, &Path) = |_, _| {};
+        let cases = [
+            // 原来没在转发：两族都关回去，再删规则
+            Case {
+                was: ("0", "0"),
+                record: true,
+                then: nothing,
+                keep: false,
+                after: (Some("0"), "0"),
+            },
+            // 原来就在转发（Docker 主机）：不动，删规则
+            Case {
+                was: ("1", "1"),
+                record: true,
+                then: nothing,
+                keep: false,
+                after: (Some("1"), "1"),
+            },
+            // 关不回去（写不进）：规则留着
+            Case {
+                was: ("0", "0"),
+                record: true,
+                then: |root, _| {
+                    let f = root.join("net/ipv4/ip_forward");
+                    std::fs::remove_file(&f).unwrap();
+                    std::fs::create_dir(&f).unwrap();
+                },
+                keep: true,
+                after: (None, "0"),
+            },
+            // 上次开机的记录：不算数，不写，删规则（重启后规则本来也没了）
+            Case {
+                was: ("0", "0"),
+                record: true,
+                then: |root, _| put(root, "kernel/random/boot_id", "another"),
+                keep: false,
+                after: (Some("1"), "1"),
+            },
+            // 记录坏了、不知道原值：规则留着
+            Case {
+                was: ("0", "0"),
+                record: true,
+                then: |_, g| {
+                    let bad = format!(r#"{{"boot":"{BOOT}","dev":"eth0","saved":{{}}}}"#);
+                    std::fs::write(g, bad).unwrap()
+                },
+                keep: true,
+                after: (Some("1"), "1"),
+            },
+            // 没有记录（服务还原过了）：删规则
+            Case {
+                was: ("1", "1"),
+                record: false,
+                then: nothing,
+                keep: false,
+                after: (Some("1"), "1"),
+            },
+        ];
+        // 桩只写一次，这一回的路径从环境变量来：macOS 头一次跑新写的可执行文件要先查一遍，每个慢半秒
+        let bins = tempfile::tempdir().unwrap();
+        let stubs = bins.path();
+        for (name, body) in [
+            ("systemctl", r#"echo "systemctl $*" >> "$LOG""#),
+            (
+                "ip",
+                "echo \"ip $* | $(cat \"$FWD\" 2>/dev/null)\" >> \"$LOG\"\nexit 2",
+            ),
+        ] {
             let f = stubs.join(name);
-            std::fs::write(&f, format!("#!/bin/sh\n{record}\nexit {exit}\n")).unwrap();
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let out = std::process::Command::new("/bin/sh")
-            .args(["-ec", &uninstall_script()])
-            .env("PATH", format!("{}:/usr/bin:/bin", stubs.display()))
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let calls = std::fs::read_to_string(&log).unwrap();
-        let lines: Vec<&str> = calls.lines().collect();
-        assert_eq!(lines[0], "systemctl disable --now cantabox-gui.service");
-        let ip: Vec<&str> = lines[1..5].to_vec();
-        assert_eq!(
-            ip,
-            [
-                "ip -4 rule del pref 9120",
-                "ip -6 rule del pref 9120",
-                "ip -4 rule del pref 9121",
-                "ip -6 rule del pref 9121"
-            ],
-            "{calls}"
-        );
+        for (n, c) in cases.into_iter().enumerate() {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path();
+            let (log, root) = (p.join("calls.log"), p.join("sys"));
+            let (svc, unit, sock) = (
+                p.join("opt/cantabox"),
+                p.join("x.service"),
+                p.join("x.sock"),
+            );
+            std::fs::create_dir_all(&svc).unwrap();
+            std::fs::write(&unit, "").unwrap();
+            std::fs::write(&sock, "").unwrap();
+            lab(&root, &["eth0"], true);
+            put(&root, "net/ipv4/ip_forward", c.was.0);
+            put(&root, "net/ipv6/conf/all/forwarding", c.was.1);
+            let backup = svc.join("gateway.json");
+            if c.record {
+                gateway::set(&Fake::new(&root).sys(), &backup, "eth0").unwrap();
+                like_singbox(&root);
+            }
+            (c.then)(&root, &backup);
+            let fwd = root.join("net/ipv4/ip_forward");
+            let s = |p: &Path| p.to_string_lossy().into_owned();
+            let script = uninstall_script_in(&s(&svc), &s(&unit), &s(&sock), &s(&root));
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("PATH", format!("{}:/usr/bin:/bin", stubs.display()))
+                .env("LOG", &log)
+                .env("FWD", &fwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{n}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let calls = std::fs::read_to_string(&log).unwrap();
+            let lines: Vec<&str> = calls.lines().collect();
+            assert_eq!(
+                lines[0], "systemctl disable --now cantabox-gui.service",
+                "{n}"
+            );
+            let dels: Vec<(&str, &str)> =
+                lines.iter().filter_map(|l| l.split_once(" | ")).collect();
+            let v4_now = std::fs::read_to_string(&fwd)
+                .ok()
+                .map(|s| s.trim().to_string());
+            let v6_now = get(&root, "net/ipv6/conf/all/forwarding");
+            if c.keep {
+                assert!(dels.is_empty(), "{n}: 规则留着：{calls}");
+            } else {
+                assert_eq!(
+                    dels.iter().map(|d| d.0).collect::<Vec<_>>(),
+                    DELS,
+                    "{n}: {calls}"
+                );
+                assert!(
+                    dels.iter().all(|d| Some(d.1) == c.after.0),
+                    "{n}: 删规则时转发已经是原值：{calls}"
+                );
+            }
+            assert_eq!(v4_now.as_deref(), c.after.0, "{n}");
+            assert_eq!(v6_now, c.after.1, "{n}");
+            assert!(!svc.exists() && !unit.exists() && !sock.exists(), "{n}");
+        }
     }
 
     /// 服务拿着锁跑这些命令：挂住的（`ip`、`nft` 等着内核里的锁）过了时限就杀掉、报错，不能卡住之后所有请求。
@@ -812,7 +958,8 @@ mod tests {
     #[test]
     fn deb_prerm_does_what_uninstall_does() {
         let prerm = include_str!("../../packaging/linux/prerm");
-        for line in uninstall_script().lines() {
+        // 缩进不比：prerm 里整段套在 `if` 里
+        for line in uninstall_script().lines().map(str::trim) {
             assert!(prerm.lines().any(|l| l.trim() == line), "prerm 缺: {line}");
         }
     }
