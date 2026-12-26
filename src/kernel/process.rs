@@ -35,7 +35,7 @@ pub(crate) fn kernel_command(
     if clean_env {
         cmd.env_clear().env("HOME", home);
         // Linux：Go 的 exec.LookPath 在 PATH 为空时找不到 `ip`、`resolvectl` 等外部命令，TUN 配路由与 DNS 可能悄悄失败。
-        // 给固定的系统目录（都是 root 所有，不来自调用方；没有在真机上验证过是否必需，3b 报告）
+        // 给固定的系统目录（都是 root 所有，不来自调用方；没单独验证过是否必需，3b 报告）
         #[cfg(target_os = "linux")]
         cmd.env("PATH", LINUX_PATH);
         // Windows 上 Go 程序没有 SystemRoot 找不到系统库（winsock 等），清环境时必须留着它

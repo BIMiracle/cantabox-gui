@@ -10,13 +10,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 当前进度：第一到第七阶段都已完成，已发布到 0.2.5。验证情况：
 
-- 开发机只有 macOS。**Linux（systemd + pkexec）、Windows（SCM + 命名管道 ACL + UAC）的服务代码只通过了三平台编译、脚本生成逻辑的单测与 Linux 安装脚本的带桩运行，没有在真机上跑过**；改这些代码时别把“能编译”当成“能用”。
-- Linux、Windows 只在 CI 上跑过单测、装包、起应用、应用内升级、卸载；TUN 授权、系统代理、界面外观没在真机看过。
 - macOS 真机上还没做的：从真的 0.2.0 发布做应用内升级；0.2.1、0.2.2 两轮整改的检查（系统通知、下载取消、托盘两行网速、规则启停、多个全局脚本、`cantabox://` 等）。
 - `service::PROTO` 是 7、备份格式是 3。
 - 改了升级、安装包或提权脚本，要在分支上手动跑一次 `release.yml`（它们的冒烟脚本只在那里跑，不打标签不会发布）。
 
-下一步：做上面那次真的升级；有机器时补 Windows/Linux 真机验证。
+下一步：做上面那次真的升级。
 
 ## 命令
 

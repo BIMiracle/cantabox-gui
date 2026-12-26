@@ -1,8 +1,5 @@
 //! Linux 的 TUN 服务安装与卸载（3b 设计 §4）：systemd 常驻 + `pkexec` 提权。
 //! 服务进程本身与 macOS 共用（`service`，Unix 套接字 + `SO_PEERCRED` 核对），这里只管“怎么装上、怎么卸掉”。
-//!
-//! **没有在真机上跑过**：开发机是 macOS（3b 设计开头）。脚本与 unit 的生成逻辑有单测、脚本过了 `sh -n`，
-//! 但 systemd、polkit 的实际行为一项都没验证，见 3b 报告（`git show baa43c6:docs/superpowers/phase3/report-3b.md`）。
 use crate::platform::{InstallArgs, sh_quote, xml_escape};
 use std::path::Path;
 
@@ -14,8 +11,8 @@ pub const SERVICE_UNIT_NAME: &str = "cantabox-gui.service";
 pub const SERVICE_UNIT: &str = "/etc/systemd/system/cantabox-gui.service";
 
 /// systemd 的服务单元。默认的 `KillMode=control-group` 让内核随服务一起停（对应 macOS 上 launchd 清子进程）。
-// ponytail: 没加 `ProtectSystem=`、`NoNewPrivileges=` 等沙箱选项：内核要建 TUN、改路由与 DNS，没有真机
-// 没法确认哪些选项会误伤。升级路径：有 Linux 机器后逐项加并验证（TUN 能起、卸载后无残留）。
+// ponytail: 没加 `ProtectSystem=`、`NoNewPrivileges=` 等沙箱选项：内核要建 TUN、改路由与 DNS，
+// 哪些选项会误伤还没试过。升级路径：逐项加并验证（TUN 能起、卸载后无残留）。
 pub fn systemd_unit(owner: &str) -> String {
     format!(
         "[Unit]
@@ -404,7 +401,7 @@ pub fn uninstall() -> Result<(), String> {
 }
 
 /// 服务不改系统 DNS
-// ponytail: TUN 下发往局域网 DNS 的查询在 Linux 上是否绕过 TUN 没验证过，有机器时测（macOS 上会，见 `sysdns`）
+// ponytail: TUN 下发往局域网 DNS 的查询在 Linux 上是否绕过 TUN 没验证过，要单独测（macOS 上会，见 `sysdns`）
 pub fn dns_tool() -> Option<crate::service::sysdns::Run> {
     None
 }

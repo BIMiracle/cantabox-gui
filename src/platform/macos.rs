@@ -259,7 +259,7 @@ pub fn reduce_motion() -> bool {
 
 /// 标题栏跟着选的外观走：原生标题栏默认跟系统，会和界面撞色。选了跟随就还给系统，
 /// 不还的话系统切换时我们也收不到通知（报来的一直是上次定的那个）。须在事件循环启动后调用。
-// ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统：没有机器验证
+// ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统；要跟着变再给它单写一份
 #[cfg(target_os = "macos")]
 pub fn set_chrome(theme: &str) {
     use objc2::MainThreadMarker;

@@ -62,7 +62,7 @@ fn path_inside(p: &str) -> bool {
 }
 
 // ponytail: 字段清单来自 macOS 实测，Linux/Windows 只按文档补了 `iptables`、`external-controller-pipe`（见 `STRIPPED`），
-// 没在这两个平台上实测过有没有别的会写文件或监听的键；有真机后对着内核文档与源码再过一遍
+// 没在这两个平台上实测过有没有别的会写文件或监听的键；升级路径：对着内核文档与源码再过一遍
 fn mihomo(config: &str, port: u16, secret: &str, addrs: &[Ipv4Addr]) -> Result<String, String> {
     check_size(config)?;
     let mut v: Value = serde_yaml_ng::from_str(config).map_err(|e| {
