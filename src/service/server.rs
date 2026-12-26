@@ -184,6 +184,7 @@ impl Server {
             secret,
             &platform::lan_addrs(),
             platform::no_ipv6(),
+            false,
         )?;
         if self.o.no_tun {
             body = strip_tun(f, &body)?;
