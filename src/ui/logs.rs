@@ -87,7 +87,12 @@ impl Line {
 }
 
 /// 打开 `route.find_process` 之后 sing-box 给每条连接记的那一行（1.14.11）：是我们要它查的，不是用户要看的
-const PROCESS_LOOKUP: [&str; 2] = ["found process path: ", "failed to search process: "];
+const PROCESS_LOOKUP: [&str; 4] = [
+    "found process path: ",
+    "failed to search process: ",
+    "found user: ",
+    "found user id: ",
+];
 
 #[derive(Default)]
 pub struct Book {
@@ -254,6 +259,9 @@ mod tests {
                 "",
                 "router: failed to search process: process not found",
             ),
+            // 读不到路径时只记用户
+            (INFO, "", "router: found user: me"),
+            (INFO, "", "router: found user id: 501"),
             // mihomo 的不受影响
             (
                 DEBUG,
