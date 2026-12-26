@@ -99,12 +99,24 @@ component ConnItem inherits Rectangle {
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
 }
 
+component TargetItem inherits FormItem {
+    title: @tr("去向");
+    Select {
+        label: @tr("去向");
+        model: Bridge.rule-targets;
+        current-value <=> Bridge.rule-target;
+        changed current-value => { Bridge.rule-changed(); }
+    }
+}
+
 component RuleForm inherits Card {
+    /// 四种匹配都有时，窄窗口里和它们并排的“去向”只剩几个字宽（实测英文），换到下一行
+    property <bool> crowded: Bridge.rule-domain != "" && Bridge.rule-ip != "" && Bridge.rule-process != "";
     init => { cancel.focus(); }
     VerticalLayout {
         padding: Theme.inset;
         spacing: 10px;
-        Label { text: @tr("给 {} 加规则", Bridge.rule-domain != "" ? Bridge.rule-domain : Bridge.rule-ip); font-weight: 700; overflow: elide; }
+        Label { text: @tr("给 {} 加规则", Bridge.rule-domain != "" ? Bridge.rule-domain : Bridge.rule-ip != "" ? Bridge.rule-ip : Bridge.rule-process); font-weight: 700; overflow: elide; }
         HorizontalLayout {
             spacing: 12px;
             FormItem {
@@ -128,19 +140,17 @@ component RuleForm inherits Card {
                         current: Bridge.rule-kind == 2;
                         picked => { Bridge.rule-kind = 2; Bridge.rule-changed(); }
                     }
+                    if Bridge.rule-process != "": Segment {
+                        text: @tr("此程序");
+                        compact: true;
+                        current: Bridge.rule-kind == 3;
+                        picked => { Bridge.rule-kind = 3; Bridge.rule-changed(); }
+                    }
                 }
             }
-            FormItem {
-                title: @tr("去向");
-                horizontal-stretch: 1;
-                Select {
-                    label: @tr("去向");
-                    model: Bridge.rule-targets;
-                    current-value <=> Bridge.rule-target;
-                    changed current-value => { Bridge.rule-changed(); }
-                }
-            }
+            if !root.crowded: TargetItem { horizontal-stretch: 1; }
         }
+        if root.crowded: TargetItem { }
         FormItem {
             title: @tr("写进这份订阅的覆写，排在所有规则最前面");
             Label { text: Bridge.rule-preview; font-family: Bridge.mono-font; font-size: 12px; wrap: word-wrap; }

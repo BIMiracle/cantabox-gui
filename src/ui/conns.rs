@@ -28,6 +28,7 @@ pub struct Conn {
 pub struct Key {
     pub domain: String,
     pub ip: String,
+    pub process: String,
 }
 
 impl Conn {
@@ -115,6 +116,7 @@ fn rule_key(metadata: &Value) -> Key {
             if sniffed.is_empty() { name } else { sniffed },
         ),
         ip: usable(Match::Ip, ip),
+        process: usable(Match::Process, &process_name(metadata)),
     }
 }
 
@@ -375,6 +377,7 @@ mod tests {
                 key: Key {
                     domain: "www.youtube.com".into(),
                     ip: String::new(),
+                    process: String::new(),
                 },
             }]
         );
@@ -467,6 +470,28 @@ mod tests {
             ));
             let key = &c[0].key;
             assert_eq!((&*key.domain, &*key.ip), (domain, ip), "{meta}");
+        }
+        // 程序名和域名各认各的；只剩程序名也能加规则
+        for (meta, domain, process) in [
+            (
+                r#""host":"a.example","process":"curl""#,
+                "a.example",
+                "curl",
+            ),
+            (
+                r#""host":"","destinationIP":"198.18.0.9","processPath":"/usr/bin/curl (me)""#,
+                "",
+                "curl",
+            ),
+            // 写不进规则的名字不给
+            (r#""host":"a.example","process":"a,b""#, "a.example", ""),
+        ] {
+            let c = list(&format!(
+                r#"{{"connections":[{{"id":"x","metadata":{{{meta}}}}}]}}"#
+            ));
+            let key = &c[0].key;
+            assert_eq!((&*key.domain, &*key.process), (domain, process), "{meta}");
+            assert_ne!(*key, Key::default(), "{meta}");
         }
     }
 

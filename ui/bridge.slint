@@ -339,10 +339,11 @@ export global Bridge {
     /// 给一条连接加规则的表单。`rule-conn` 是哪条连接，关了之后那一行拿回焦点再清
     in property <bool> rule-open;
     in-out property <string> rule-conn;
-    /// 能匹配的域名和 IP，空 = 不能按它写
+    /// 能匹配的域名、IP、程序名，空 = 不能按它写
     in property <string> rule-domain;
     in property <string> rule-ip;
-    /// 0 仅此域名、1 域名及子域名、2 目标 IP
+    in property <string> rule-process;
+    /// 0 仅此域名、1 域名及子域名、2 目标 IP、3 此程序
     in-out property <int> rule-kind;
     in property <[string]> rule-targets;
     in-out property <string> rule-target;

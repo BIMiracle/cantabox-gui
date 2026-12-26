@@ -21,7 +21,7 @@ thread_local! {
 }
 
 /// 匹配方式，按界面上的顺序
-const KINDS: [Match; 3] = [Match::Domain, Match::Suffix, Match::Ip];
+const KINDS: [Match; 4] = [Match::Domain, Match::Suffix, Match::Ip, Match::Process];
 
 fn open(b: &crate::Bridge<'_>, id: &str) {
     let Some((conn, alive)) = live::shown_conn(id) else {
@@ -34,9 +34,15 @@ fn open(b: &crate::Bridge<'_>, id: &str) {
     b.set_rule_target(targets[0].as_str().into());
     let targets: Vec<SharedString> = targets.into_iter().map(Into::into).collect();
     b.set_rule_targets(ModelRc::new(VecModel::from(targets)));
-    b.set_rule_kind(if conn.key.domain.is_empty() { 2 } else { 0 });
+    // 有域名按域名，没有就按 IP；两样都写不出的只能按程序
+    b.set_rule_kind(match (&*conn.key.domain, &*conn.key.ip) {
+        ("", "") => 3,
+        ("", _) => 2,
+        _ => 0,
+    });
     b.set_rule_domain(conn.key.domain.into());
     b.set_rule_ip(conn.key.ip.into());
+    b.set_rule_process(conn.key.process.into());
     b.set_rule_error("".into());
     b.set_rule_busy(false);
     b.set_rule_conn(id.into());
@@ -54,6 +60,7 @@ fn filled(b: &crate::Bridge<'_>) -> Option<NewRule> {
     let value = match kind {
         Match::Ip => b.get_rule_ip(),
         Match::Domain | Match::Suffix => b.get_rule_domain(),
+        Match::Process => b.get_rule_process(),
     };
     FORM.with_borrow(|f| {
         let f = f.as_ref()?;

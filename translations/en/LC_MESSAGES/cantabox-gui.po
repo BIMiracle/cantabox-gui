@@ -735,6 +735,9 @@ msgstr "This domain"
 msgid "域名及子域名"
 msgstr "With subdomains"
 
+msgid "此程序"
+msgstr "This program"
+
 msgid "去向"
 msgstr "Send to"
 
