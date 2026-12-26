@@ -458,11 +458,13 @@ export component SettingsPage inherits VerticalLayout {
                                     reveal(y, h) => { root.show(y, h); }
                                     AppButton {
                                         height: 32px;
-                                        text: link.ours ? @tr("已由 CantaBox 打开") : @tr("用 CantaBox 打开");
+                                        text: !link.ours ? @tr("用 CantaBox 打开") : Bridge.portable ? @tr("取消关联") : @tr("已由 CantaBox 打开");
                                         label: link.scheme + ":// " + self.text;
-                                        enabled: !link.ours;
+                                        enabled: !link.ours || Bridge.portable;
                                         changed focused => { if (self.focused) { links.show-self(); } }
-                                        clicked => { Bridge.claim-links(link.scheme); }
+                                        clicked => {
+                                            if (link.ours) { Bridge.release-links(link.scheme); } else { Bridge.claim-links(link.scheme); }
+                                        }
                                     }
                                 }
                             }

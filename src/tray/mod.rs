@@ -9,6 +9,7 @@ use crate::ipc::{After, Req};
 use crate::kernel::follow::Follow;
 use crate::kernel::groups::Group;
 use crate::platform::sysproxy::{Syntax, proxy_env};
+use crate::portable::{self, Touch};
 use crate::service::ServiceState;
 use crate::store::{Secret, Store, SubMeta, acquire_lock};
 use crate::subscription::hide_urls;
@@ -101,7 +102,7 @@ fn sub_name(subs: &[SubMeta], id: &str) -> String {
         .map_or_else(String::new, |s| s.name.into())
 }
 
-/// 成了给出要紧的结果，写在通知正文里；没有就是空的
+/// 成了给出要紧的结果，写在通知正文里；没有就是空的。没成而原因是空的 = 用户自己取消的，不用告诉他
 type Action = Box<dyn FnOnce(&Engine) -> Result<String, String> + Send>;
 
 /// 切模式。给出切完之后实际怎么样
@@ -118,6 +119,15 @@ pub fn switch_mode(e: &Engine, mode: &str) -> Result<String, String> {
     // 直连没有节点可说
     let node = e.groups(mode).1.filter(|_| mode != "direct");
     Ok(effect(e.api().is_some(), node.as_deref()))
+}
+
+/// 开关 TUN。要装服务时先问 `confirm`（只有绿色版真的会问）
+fn switch_tun(e: &Engine, on: bool, confirm: impl FnOnce() -> bool) -> Result<String, String> {
+    if on && e.status().service.needs_install() && !confirm() {
+        return Err(String::new());
+    }
+    e.set_tun(on)?;
+    Ok(effect(!on || e.api().is_some(), None))
 }
 
 /// 同一个菜单项还有几次没做完。连着点的时候只说最后做完的那次。
@@ -316,12 +326,31 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
         Some(link) => Req::OpenLink(Secret(link.clone())),
         None => Req::ShowWindow,
     };
-    let Some(_lock) = lock_or_tell(&dir, &req, Duration::from_secs(5))? else {
+    let lock = lock_or_tell(&dir, &req, Duration::from_secs(5)).inspect_err(|e| {
+        // 解压到了 Program Files 之类写不了的地方。不改存到别处：用户会以为数据跟着文件夹走
+        if portable::on() && e.is::<std::io::Error>() {
+            let dir = dir.display();
+            portable::tell(&trf!(
+                "不能写入 {dir}：{e}\n\n请把整个文件夹移到能写入的地方，例如“文档”。",
+                "Cannot write to {dir}: {e}\n\nMove the whole folder somewhere writable, such as Documents."
+            ));
+        }
+    })?;
+    let Some(lock) = lock else {
         return Ok(());
     };
     let store = Store::new(dir.clone())?;
     // 要在引擎起内核之前：启动时的报错也按选的语言
     crate::i18n::set(&store.load_settings().lang);
+    let Some(_only) = crate::platform::only_tray() else {
+        // 提示开着时再双击，别卡在等这个锁上
+        drop(lock);
+        portable::tell(tr!(
+            "另一个 CantaBox 正在运行。请先从它的托盘图标退出，再打开这个。",
+            "Another copy of CantaBox is running. Quit it from its tray icon, then open this one."
+        ));
+        return Ok(());
+    };
     // 随包的地理数据要在内核起来之前放好（6a 设计 §3.2）；放不进去内核会自己下载
     if let Some(from) = crate::kernel::bundled_geo_dir()
         && let Err(e) = crate::kernel::seed_geodata(&from, &store.mihomo_dir())
@@ -479,12 +508,16 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             going.start();
             std::thread::spawn(move || {
                 let r = f(&e);
-                if let Err(err) = &r {
-                    eprintln!("cantabox-gui: {}", hide_urls(err));
+                let cancelled = r.as_ref().is_err_and(String::is_empty);
+                if !cancelled {
+                    if let Err(err) = &r {
+                        eprintln!("cantabox-gui: {}", hide_urls(err));
+                    }
+                    FAILED.set(&r, Instant::now());
                 }
-                FAILED.set(&r, Instant::now());
+                // 取消了也要：点的时候菜单已经把对勾改了
                 refresh(&e, &w);
-                if going.last() {
+                if going.last() && !cancelled {
                     let (title, body) = said(&did, &r);
                     crate::platform::notify(title, &body);
                 }
@@ -509,10 +542,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
         let t = tray.as_weak();
         move || {
             let on = !t.upgrade().is_some_and(|t| t.get_tun());
-            let f = move |e: &Engine| {
-                e.set_tun(on)?;
-                Ok(effect(!on || e.api().is_some(), None))
-            };
+            let f = move |e: &Engine| switch_tun(e, on, || portable::confirm(Touch::Tun));
             a(Did::Tun(on), Box::new(f));
         }
     });
@@ -843,6 +873,36 @@ mod tests {
         ] {
             assert_eq!(service_installed(s), want, "{s:?}");
         }
+    }
+
+    /// 绿色版要装服务时先问，点了“取消”什么都不动；关 TUN 不问
+    #[test]
+    fn tun_asks_before_installing_the_service() {
+        use std::sync::atomic::AtomicUsize;
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        let installed = Arc::new(AtomicUsize::new(0));
+        let count = installed.clone();
+        let e = Engine::with(
+            store.clone(),
+            Err("测试里没有内核".into()),
+            Err("测试里没有 sing-box".into()),
+            crate::engine::ProxyCtl::fake(|_, _| Ok(())),
+            crate::engine::ServiceCfg {
+                install: Box::new(move || {
+                    count.fetch_add(1, Relaxed);
+                    Ok(())
+                }),
+                ..crate::engine::ServiceCfg::noop(d.path().join("no-service.sock"))
+            },
+        );
+        let now = || (installed.load(Relaxed), store.load_settings().tun);
+        assert_eq!(switch_tun(&e, true, || false), Err(String::new()));
+        assert_eq!(now(), (0, false), "取消了");
+        assert!(switch_tun(&e, true, || true).is_ok());
+        assert_eq!(now(), (1, true));
+        assert!(switch_tun(&e, false, || panic!("关也问")).is_ok());
+        assert_eq!(now(), (1, false));
     }
 
     /// 浏览器带着链接把我们起起来时，另一个托盘可能刚拿到锁、还没听套接字，也可能正在退出：链接都不能丢

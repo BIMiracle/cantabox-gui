@@ -198,14 +198,19 @@ pub fn claim_links(scheme: &str) -> Result<(), String> {
     claim_links_in(dev_instance(), scheme)
 }
 
-fn claim_links_in(dev: bool, scheme: &str) -> Result<(), String> {
-    if dev {
-        return Err(tr!(
+fn refuse_in_dev(dev: bool) -> Result<(), String> {
+    match dev {
+        true => Err(tr!(
             "开发实例，没有改默认程序",
             "Development instance; the default app was not changed"
         )
-        .into());
+        .into()),
+        false => Ok(()),
     }
+}
+
+fn claim_links_in(dev: bool, scheme: &str) -> Result<(), String> {
+    refuse_in_dev(dev)?;
     let exe = own_exe()?;
     if translocated(&exe) {
         return Err(tr!(
@@ -215,6 +220,35 @@ fn claim_links_in(dev: bool, scheme: &str) -> Result<(), String> {
         .into());
     }
     imp::claim_links(&exe, scheme)
+}
+
+/// 取消登记，不再由我们打开。只有绿色版给这个按钮：安装版卸载时会清掉，绿色版没有卸载程序
+pub fn release_links(scheme: &str) -> Result<(), String> {
+    release_links_in(dev_instance(), scheme)
+}
+
+fn release_links_in(dev: bool, scheme: &str) -> Result<(), String> {
+    refuse_in_dev(dev)?;
+    windows::release_links(&own_exe()?, scheme)
+}
+
+/// 同一个用户只跑一个托盘。数据目录里的锁管不到别的数据目录：绿色版和安装版各有各的，而 TUN 服务、
+/// 系统代理只有一份，后起的那个会把前一个在服务里的内核当成孤儿停掉。
+/// 拿着返回的东西期间有效，进程被杀系统会收回；None = 已经有一个。
+// ponytail: 只有 Windows 有绿色版，别的平台不查；0.2.5 和更早的版本不占这个名字，和它们同时跑拦不住
+pub fn only_tray() -> Option<Box<dyn std::any::Any>> {
+    #[cfg(windows)]
+    if !dev_instance() {
+        // 前一个可能正在退出，等它一会儿
+        for _ in 0..20 {
+            if let Some(name) = imp::own_name(r"Local\CantaBoxTray") {
+                return Some(name);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        return None;
+    }
+    Some(Box::new(()))
 }
 
 /// 用户在系统里要求少一点动画。
@@ -828,8 +862,10 @@ pub(crate) mod tests {
 
     #[test]
     fn dev_instance_never_claims_links() {
-        let e = claim_links_in(true, "clash").unwrap_err();
-        assert!(e.contains("开发实例"), "{e}");
+        for f in [claim_links_in, release_links_in] {
+            let e = f(true, "clash").unwrap_err();
+            assert!(e.contains("开发实例"), "{e}");
+        }
     }
 
     #[test]

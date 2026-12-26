@@ -1,0 +1,2 @@
+有这个文件，CantaBox 就把设置和订阅存在旁边的 data 文件夹里。请不要删除它。
+This file makes CantaBox keep its settings and subscriptions in the "data" folder next to it. Please do not delete it.

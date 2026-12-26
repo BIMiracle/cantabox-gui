@@ -561,6 +561,9 @@ export global Bridge {
     /// 设置页上一种链接一行
     in property <[LinkRow]> links;
     callback claim-links(string);
+    /// 绿色版：没有卸载程序替它清登记，这几行多一个“取消关联”
+    in property <bool> portable;
+    callback release-links(string);
     /// 应用商店程序的放行，只有 Windows 有这一行。`store-busy`：1 正在放行、2 正在撤销（多半停在授权框上）
     in property <bool> store-shown;
     in property <int> store-busy;

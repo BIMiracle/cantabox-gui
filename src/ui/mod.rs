@@ -23,6 +23,7 @@ mod updates;
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
 use crate::kernel::Api;
+use crate::portable::{self, Touch};
 use crate::service::ServiceState;
 use model::{
     Delay, Tested, banner, delay_from_history, effective_mode, headline, kind_label, relative_time,
@@ -293,8 +294,20 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     live::applied(w, st.applied);
 }
 
-/// 开关 TUN 单独处理：可能一直停在系统授权框上，期间开关要禁用，定时刷新不能把提示清掉
+/// 要装服务时，绿色版先问一句
 fn set_tun(w: &slint::Weak<crate::MainWindow>, l: &Link, on: bool) {
+    let Some(ui) = w.upgrade() else { return };
+    let service = STATE.with_borrow(|s| s.service);
+    // 还没问到服务的状态时也问：宁可多问一次
+    if !on || service.is_some_and(|s| !s.needs_install()) {
+        return switch_tun(w, l, on);
+    }
+    let (w, l) = (w.clone(), l.clone());
+    portable::ask(&ui, Touch::Tun, move || switch_tun(&w, &l, on));
+}
+
+/// 开关 TUN 单独处理：可能一直停在系统授权框上，期间开关要禁用，定时刷新不能把提示清掉
+fn switch_tun(w: &slint::Weak<crate::MainWindow>, l: &Link, on: bool) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
     if !b.get_tun_pending().is_empty() {
@@ -522,6 +535,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     bridge.set_speed_in_title(crate::platform::SPEED_IN_TITLE);
     bridge.set_app_menu(crate::platform::APP_MENU);
     bridge.set_calm(crate::platform::reduce_motion());
+    bridge.set_portable(portable::on());
     bridge.set_store_shown(crate::platform::STORE_APPS);
     STATE.with_borrow(|s| {
         bridge.set_subs(ModelRc::from(s.subs.clone()));
@@ -1606,6 +1620,35 @@ mod tests {
             assert!(top < 520 - 20 - 5 * 12, "至少要有五行：从 {top} 开始");
             s.open(0);
             assert!(s.shot()[top * row..] == alone[top * row..]);
+        });
+    }
+
+    /// 绿色版开 TUN 要装服务时先问：取消了请求不发出去，开关也不停在“等待授权”上。不用装就不问
+    #[test]
+    fn tun_asks_before_installing_the_service() {
+        use crate::portable::ANSWER;
+        use std::sync::atomic::Ordering::SeqCst;
+        on_screen(|s| {
+            let tray = subs::tests::Tray::new();
+            let b = s.w.global::<crate::Bridge>();
+            for (service, on, answer, want) in [
+                (Some(ServiceState::NotInstalled), true, Some(false), 0),
+                (None, true, Some(false), 0),
+                (Some(ServiceState::Outdated), true, Some(true), 1),
+                (Some(ServiceState::Ready), true, Some(false), 1),
+                (Some(ServiceState::NotInstalled), false, Some(false), 1),
+                // 安装版不问
+                (Some(ServiceState::NotInstalled), true, None, 1),
+            ] {
+                let case = format!("{service:?} {on} {answer:?}");
+                ANSWER.set(answer);
+                STATE.with_borrow_mut(|s| s.service = service);
+                tray.sent.store(0, SeqCst);
+                set_tun(&s.w.as_weak(), &tray.link(), on);
+                assert_eq!(b.get_tun_pending().is_empty(), want == 0, "{case}");
+                s.until(|| b.get_tun_pending().is_empty());
+                assert_eq!(tray.sent.load(SeqCst), want, "{case}");
+            }
         });
     }
 

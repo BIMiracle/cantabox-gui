@@ -71,6 +71,51 @@ pub fn claim_links(exe: &str, scheme: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 取消登记。只删还指着我们的：用户后来可能把它交给了别的程序
+#[cfg(windows)]
+pub fn release_links(exe: &str, scheme: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+    if !links_ours(exe, scheme) {
+        return Ok(());
+    }
+    let key = wide(&link_key(scheme));
+    // SAFETY: 键名以 0 结尾
+    match unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) } {
+        0 => Ok(()),
+        code => Err(trf!(
+            "取消关联失败：错误 {code}",
+            "Cannot remove the link association: error {code}"
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn release_links(_exe: &str, _scheme: &str) -> Result<(), String> {
+    Err(tr!("只有 Windows 需要这样做", "Only Windows needs this").into())
+}
+
+/// 占住一个名字，别的进程占着时是 None。放开返回的东西或进程没了，系统就收回。
+/// 句柄缺省不给子进程继承，托盘被杀后留下的内核不会替它占着
+#[cfg(windows)]
+pub fn own_name(name: &str) -> Option<Box<dyn std::any::Any>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name = wide(name);
+    // SAFETY: 名字以 0 结尾；错误码紧接着读，中间没有别的调用
+    let (handle, code) = unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        (handle, GetLastError())
+    };
+    if handle.is_null() {
+        // 占着它的是提了权的：打不开，但是有。别的错误说不准，不拦
+        return (code != ERROR_ACCESS_DENIED).then(|| Box::new(()) as _);
+    }
+    // SAFETY: 刚建的句柄，只有这里拿着
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    (code != ERROR_ALREADY_EXISTS).then(|| Box::new(handle) as _)
+}
+
 /// 读 `HKCU\<key>` 下的一个字符串，读不到是 None。
 /// 直接调注册表 API 而不是 `reg.exe`：它的输出是本地代码页，中文用户名的路径读回来是乱码
 #[cfg(windows)]
@@ -1026,6 +1071,34 @@ mod tests {
         assert_eq!(s.as_deref(), Some("127.0.0.1:7890"));
         assert_eq!(missing, None);
         assert_eq!((n, no_n), (Some(1), None));
+    }
+
+    /// 只删还指着自己的登记：后来交给别的程序的不动。用的是自己的测试链接
+    #[cfg(windows)]
+    #[test]
+    fn links_are_given_back_only_when_ours() {
+        const SCHEME: &str = "cantabox-test";
+        let (a, b) = (r"C:\a\cantabox-gui.exe", r"C:\b\other.exe");
+        claim_links(b, SCHEME).unwrap();
+        release_links(a, SCHEME).unwrap();
+        assert!(links_ours(b, SCHEME), "删了别人的");
+        release_links(b, SCHEME).unwrap();
+        assert!(!links_ours(b, SCHEME));
+        assert_eq!(reg_get_sz(&link_key(SCHEME), "URL Protocol"), None);
+        // 本来就没有
+        release_links(b, SCHEME).unwrap();
+    }
+
+    /// 占着时别处拿不到，放开就能拿
+    #[cfg(windows)]
+    #[test]
+    fn a_name_has_one_owner() {
+        let name = format!(r"Local\CantaBoxTest-{}", std::process::id());
+        let first = own_name(&name);
+        assert!(first.is_some());
+        assert!(own_name(&name).is_none());
+        drop(first);
+        assert!(own_name(&name).is_some());
     }
 
     /// 安装程序是静态脚本：卸载应用要删的服务与开机启动项得和这里一致；

@@ -8,6 +8,7 @@ use super::{Link, STATE, act, act_then, ask, model, reload, subs, sync};
 use crate::engine::ConfigView;
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
+use crate::portable::{self, Touch};
 use crate::store::{PortKind, Store};
 use model::headline;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
@@ -302,11 +303,23 @@ fn show_links(ours: [bool; LINK_ROWS.len()]) {
 
 fn claim_links(w: &slint::Weak<crate::MainWindow>, row: SharedString) {
     let Some(ui) = w.upgrade() else { return };
+    let w = w.clone();
+    let claim = move || change_links(&w, row, crate::platform::claim_links);
+    portable::ask(&ui, Touch::Links, claim);
+}
+
+/// 登记或取消一行管的几种链接
+fn change_links(
+    w: &slint::Weak<crate::MainWindow>,
+    row: SharedString,
+    change: fn(&str) -> Result<(), String>,
+) {
+    let Some(ui) = w.upgrade() else { return };
     notice::clear(&ui);
     let w = w.clone();
     std::thread::spawn(move || {
         let mut all = LINK_ROWS.iter().filter(|r| row == r.0).flat_map(|r| r.1);
-        let error = all.find_map(|scheme| crate::platform::claim_links(scheme).err());
+        let error = all.find_map(|scheme| change(scheme).err());
         let _ = w.upgrade_in_event_loop(move |_| link_error(&row, error));
         load_links(&w);
     });
@@ -428,6 +441,15 @@ fn open_data_dir(w: &slint::Weak<crate::MainWindow>, dir: &std::path::Path) {
 
 /// 开机启动不经托盘：写的是当前用户的启动项，指向的就是本程序
 fn set_autostart(w: &slint::Weak<crate::MainWindow>, on: bool) {
+    let Some(ui) = w.upgrade() else { return };
+    if !on {
+        return write_autostart(w, on);
+    }
+    let w = w.clone();
+    portable::ask(&ui, Touch::Autostart, move || write_autostart(&w, on));
+}
+
+fn write_autostart(w: &slint::Weak<crate::MainWindow>, on: bool) {
     let Some(ui) = w.upgrade() else { return };
     let id = notice::begin(&ui, "");
     let failed = crate::platform::set_autostart(on).err();
@@ -584,6 +606,11 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         )));
     hook!(on_open_data_dir, |wk, l| open_data_dir(&wk, &l.dir));
     hook!(on_claim_links, |wk, _l, row| claim_links(&wk, row));
+    hook!(on_release_links, |wk, _l, row| change_links(
+        &wk,
+        row,
+        crate::platform::release_links
+    ));
     hook!(on_store_apps, |wk, _l, allow| store_apps(&wk, allow));
     hook!(on_set_autostart, |wk, _l, on| set_autostart(&wk, on));
     hook!(on_set_silent_start, |wk, l, on| {
@@ -974,6 +1001,32 @@ pub(super) mod tests {
             show_links([true; 3]);
             assert_eq!(rows()[2..], [row("cantabox", "")]);
             assert!(last().is_empty());
+        });
+    }
+
+    /// 绿色版没有卸载程序，已经归我们的链接要能在这里取消
+    #[test]
+    fn the_portable_copy_can_give_links_back() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            open(s, &nobody(), 0);
+            let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+            let log = asked.clone();
+            b.on_claim_links(move |row| log.borrow_mut().push(format!("要 {row}")));
+            let log = asked.clone();
+            b.on_release_links(move |row| log.borrow_mut().push(format!("还 {row}")));
+            show_links([false, false, true]);
+            let last = |portable: bool, ours: bool| {
+                b.set_portable(portable);
+                show_links([true, ours, true]);
+                s.open(0);
+                s.open(7);
+                s.back_and_enter(1);
+                asked.take()
+            };
+            assert_eq!(last(true, true), ["还 sing-box"]);
+            assert_eq!(last(true, false), ["要 sing-box"]);
+            assert!(!last(false, true).contains(&"还 sing-box".to_string()));
         });
     }
 

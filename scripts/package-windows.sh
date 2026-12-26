@@ -32,6 +32,8 @@ win() { cygpath -w "$PWD/$1"; }
   "-DOUT=$(win "dist/CantaBox-$version-windows-$arch-setup.exe")" "-DICON=$(win assets/app-icon.ico)" \
   "$(win packaging/windows/installer.nsi)"
 
+# 绿色版的标记（见 src/portable.rs）。上面的安装程序装的是同一个目录，所以要等它打完再放
+cp packaging/windows/portable.txt "$stage/"
 # Git Bash 里没有 zip，系统自带的 tar.exe 按扩展名出 zip
 zip=dist/CantaBox-$version-windows-$arch-portable.zip
 rm -f "$zip"
