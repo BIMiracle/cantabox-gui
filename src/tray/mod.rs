@@ -475,6 +475,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             });
             loop {
                 refresh(&e, &w);
+                tell(&e); // 刚才启动、看护时出的事
                 for _ in 0..5 {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                     if e.poll_custom() {
@@ -482,7 +483,6 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 e.tick();
-                tell(&e);
             }
         });
     }

@@ -73,6 +73,8 @@ struct Inner {
     params: Option<RunParams>,
     /// 内核自己退出了，看护还没管过。谁先发现的不一定：画菜单、窗口取状态都会看
     crashed: bool,
+    /// 刚说过内核意外退出，到这时候之前再退出、又起回来的不说
+    quit_quiet_until: Option<Instant>,
     error: Option<Fault>,
     /// `start` 跑过了。没跑过时 run.json 还是上次的，没人看过
     started: bool,
@@ -188,6 +190,7 @@ impl Engine {
             custom_seen: Custom::default(),
             params: None,
             crashed: false,
+            quit_quiet_until: None,
             error: None,
             started: false,
             watch: Default::default(),

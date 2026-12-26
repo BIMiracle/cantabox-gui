@@ -10,6 +10,9 @@ use std::sync::TryLockError;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime};
 
+/// 内核起来又退出、反复这样的，隔多久说一次
+const QUIT_QUIET: Duration = Duration::from_secs(600);
+
 /// 从 sing-box 的可用配置读回控制接口，回退时按原样重起
 pub(super) fn singbox_run_params(path: &Path) -> Option<RunParams> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
@@ -328,7 +331,18 @@ impl Engine {
         if s.active.is_none() {
             return Ok(());
         }
-        self.apply_locked(&mut g)
+        // 有可用配置就是以前跑起来过：这次多半是开机自动打开的，人没在看，没起来要说。
+        // 要在应用之前看：成了会换掉它
+        let ran = self.store.mihomo_dir().join("good.yaml").exists()
+            || self.store.singbox_dir().join(SB_GOOD).exists();
+        let r = self.apply_locked(&mut g);
+        if let Err(e) = &r
+            && ran
+            && !Self::running(&mut g)
+        {
+            self.tell_down(e);
+        }
+        r
     }
 
     fn restore_singbox(&self, g: &mut Inner, good: &Path) {
@@ -451,7 +465,7 @@ impl Engine {
             if !healthy && may_retry {
                 let quit = std::mem::take(&mut g.crashed);
                 let old = g.kernel.take();
-                // 在跑过才说。一直起不来的已经说过；启动时、用户操作时没起来的不是退出
+                // 在跑过才说。一直起不来的已经说过，启动时没起来的由 `start` 说，用户操作时没起来的他看到了
                 let lost = quit || old.is_some();
                 if let Some(mut k) = old {
                     k.stop();
@@ -470,23 +484,38 @@ impl Engine {
 
     /// 看护重起过在跑的内核，告诉用户。`quit`：它是自己退出的，不是看护停掉的。
     /// 不说死其间的流量去了哪：开着 TUN 时直接连出去，只开系统代理时多半是连不上
-    /// ponytail: 起来又退出、反复这样的，每次都说（最密 10 秒一次）；真有人嫌吵再隔一段时间说一次
     fn tell_restart(&self, g: &mut Inner, quit: bool, r: Result<(), String>) {
         // 正在装卸服务、换内核：内核是跟着停的，结果由那边说。拿不到才算，不等
         if matches!(self.toggling.try_lock(), Err(TryLockError::WouldBlock)) {
             return;
         }
         match (Self::running(g), r) {
-            (true, _) if quit => self.alert(
-                tr!("内核意外退出", "The core quit unexpectedly"),
-                tr!(
-                    "已重新启动。中断期间的流量可能没有经过代理",
-                    "It has been restarted. Traffic in the meantime may not have gone through the proxy"
-                ),
-            ),
-            (false, Err(e)) => self.alert(tr!("内核未运行", "The core is not running"), &e),
+            (true, _) if quit => {
+                let now = Instant::now();
+                if g.quit_quiet_until.is_some_and(|t| now < t) {
+                    return;
+                }
+                g.quit_quiet_until = Some(now + QUIT_QUIET);
+                self.alert(
+                    tr!("内核意外退出", "The core quit unexpectedly"),
+                    tr!(
+                        "已重新启动。中断期间的流量可能没有经过代理",
+                        "It has been restarted. Traffic in the meantime may not have gone through the proxy"
+                    ),
+                );
+            }
+            (false, Err(e)) => self.tell_down(&e),
             _ => {}
         }
+    }
+
+    /// 原因放在后面：内核自检的报错可能很长，通知会截断，要紧的那句不能被截掉
+    fn tell_down(&self, e: &str) {
+        let body = trf!(
+            "流量现在不经过代理。原因：{e}",
+            "Traffic is not going through the proxy now. Reason: {e}"
+        );
+        self.alert(tr!("内核未运行", "The core is not running"), &body);
     }
 
     /// 托盘退出（含注销、关机，见 `platform::on_exit`）。可能被调用两次
@@ -926,7 +955,8 @@ mod tests {
         t.eng.set_path(Flavor::Mihomo, Ok("/nonexistent".into()));
         kill9(mihomo_pid(&t.eng));
         t.eng.tick();
-        once("内核未运行：无法运行 mihomo");
+        let down = "内核未运行：流量现在不经过代理。原因：无法运行 mihomo";
+        once(down);
         retry();
         retry();
         assert_eq!(told(&t.eng), [""; 0], "一直起不来");
@@ -935,30 +965,69 @@ mod tests {
         retry();
         assert!(t.eng.status().running);
         assert_eq!(told(&t.eng), [""; 0]);
+        t.eng.set_path(Flavor::Mihomo, Ok("/nonexistent".into()));
         kill9(mihomo_pid(&t.eng));
         t.eng.tick();
-        once("已重新启动");
+        once(down);
     }
 
-    /// 没有东西可跑、启动时就没起来过，都不是退出了
+    /// 起来又退出、一直这样的，不能每 10 秒弹一条
     #[test]
-    fn a_core_that_never_ran_is_not_told() {
-        for active in [None, Some("a".to_string())] {
+    fn a_core_that_keeps_crashing_is_not_told_every_time() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let crash = || {
+            kill9(mihomo_pid(&t.eng));
+            t.eng.tick();
+            assert!(t.eng.status().running);
+            told(&t.eng).len()
+        };
+        assert_eq!([crash(), crash(), crash()], [1, 0, 0]);
+        let until = t.eng.g().quit_quiet_until.unwrap();
+        assert!(until > Instant::now() + Duration::from_secs(9 * 60));
+        t.eng.g().quit_quiet_until = Some(Instant::now()); // 时候到了
+        assert_eq!([crash(), crash()], [1, 0]);
+    }
+
+    /// 以前跑起来过，这次开机却没起来：人多半不在看，要说一次。没用过的、没有订阅的不说，
+    /// 之后看护重试、用户自己再点启用也不说
+    #[test]
+    fn a_core_that_cannot_start_at_launch_is_told() {
+        let (good, sb_good) = (Some("mihomo/good.yaml"), Some("singbox/main-good.json"));
+        for (active, ran, want) in [
+            (Some("a"), good, 1),
+            (Some("a"), sb_good, 1),
+            (Some("a"), None, 0),
+            (None, good, 0),
+        ] {
             let (_d, store, eng) = idle();
             let sub = r#"{"id":"a","name":"x","url":"u"}"#;
             let sub = serde_json::from_str(sub).unwrap();
             store.save_sub(&sub, Some(GOOD)).unwrap();
             let settings = Settings {
-                active,
+                active: active.map(String::from),
                 ..Default::default()
             };
             store.save_settings(&settings).unwrap();
-            eng.tick();
+            // 内容读不出来，换回上一份也起不来
+            if let Some(ran) = ran {
+                let good = store.dir().join(ran);
+                std::fs::create_dir_all(good.parent().unwrap()).unwrap();
+                std::fs::write(good, "{}").unwrap();
+            }
             let _ = eng.start();
-            eng.g().retry_apply_at = None;
+            let got = told(&eng);
+            assert_eq!(got.len(), want, "{active:?} {ran:?} {got:?}");
+            assert!(got.iter().all(|s| s.starts_with("内核未运行：")), "{got:?}");
+            for _ in 0..2 {
+                eng.g().retry_apply_at = None;
+                eng.tick();
+            }
+            eng.activate("a").unwrap_err();
             eng.tick();
             assert!(!eng.status().running);
-            assert_eq!(told(&eng), [""; 0], "{:?}", settings.active);
+            assert_eq!(told(&eng), [""; 0], "{active:?} {ran:?}");
         }
     }
 

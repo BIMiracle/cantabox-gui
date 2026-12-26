@@ -451,10 +451,6 @@ impl Engine {
             .into());
         }
         self.store.remove_sub(id);
-        let mut c = self.chores();
-        let own = format!("{id}/");
-        c.saved.told.retain(|key, _| !key.starts_with(&own));
-        self.save_chores(&c);
         Ok(())
     }
 
@@ -492,6 +488,7 @@ impl Engine {
             };
             let e = subscription::hide_urls(&e);
             eprintln!("cantabox-gui: 自动更新订阅失败: {e}");
+            let mut g = self.g(); // 见 `usage_due`
             // 拉的时候用户把它删了、改了、自己更新过，就不再到期：没成是因为这个，不用说
             let still = self.find_sub(&id).filter(|m| due(m, now()));
             if let Some(m) = still
@@ -505,14 +502,26 @@ impl Engine {
                 self.alert(&title, &e);
             }
             let again = Instant::now() + Duration::from_secs(600);
-            self.g().retry_update_at.insert(id, again);
+            g.retry_update_at.insert(id, again);
         }
     }
 
     /// 流量快用完、快到期，每变重一级说一次，和订阅页用同一套标准。托盘接在 `update_due` 后面调
     pub fn usage_due(&self) {
         let now = now();
-        for m in self.store.list_subs() {
+        // 删订阅、恢复备份都拿着这把锁：不会给列出来之后刚删掉的发通知、留下记录
+        let _g = self.g();
+        let subs = self.store.list_subs();
+        {
+            let mut c = self.chores();
+            let all = c.saved.told.len();
+            let kept = |key: &str| subs.iter().any(|m| key.split('/').next() == Some(&m.id));
+            c.saved.told.retain(|key, _| kept(key));
+            if c.saved.told.len() != all {
+                self.save_chores(&c);
+            }
+        }
+        for m in subs {
             for (what, u) in [
                 ("traffic", usage(m.used, m.total, None, now)),
                 ("expire", usage(None, None, m.expire, now)),
@@ -530,8 +539,9 @@ mod tests {
     use super::*;
     use crate::engine::chores::Chores;
     use crate::engine::testing::{
-        GOOD, GOOD_BA, NAIVE, engine_changing_mode_on_proxy_off, idle, mihomo_pid, now_of,
-        proxy_on, restarted, sb_unstartable, serve, serve_hooked, t, t2, test_singbox, told,
+        GOOD, GOOD_BA, NAIVE, bare, engine_changing_mode_on_proxy_off, idle, mihomo_pid,
+        no_service, now_of, proxy_on, restarted, sb_unstartable, serve, serve_hooked, t, t2,
+        test_singbox, told,
     };
     use crate::kernel::kill9;
     use std::net::TcpListener;
@@ -914,7 +924,48 @@ mod tests {
         assert_eq!(told(&again), [""; 0], "重启后不再说一遍");
         assert_eq!(again.chores().saved.told.len(), 2);
         again.remove_sub("a").unwrap();
+        again.usage_due();
         assert!(Chores::load(store.dir()).told.is_empty());
+    }
+
+    /// 存一份快用完的
+    fn nearly_used_up(eng: &Engine) {
+        let sub = r#"{"id":"a","name":"x","url":"u","used":90,"total":100}"#;
+        let sub = serde_json::from_str(sub).unwrap();
+        eng.store.save_sub(&sub, Some(GOOD)).unwrap();
+    }
+
+    /// 恢复备份时删掉的订阅不经过 `remove_sub`，它说过什么也要忘掉
+    #[test]
+    fn what_was_told_of_a_sub_gone_in_a_restore_is_forgotten() {
+        let (d, eng) = bare(no_service());
+        let backup = d.path().join("empty.json");
+        std::fs::write(&backup, crate::backup::export(&eng.store).unwrap()).unwrap();
+        nearly_used_up(&eng);
+        eng.usage_due();
+        assert_eq!(told(&eng).len(), 1);
+        eng.restore(&backup).unwrap();
+        assert!(eng.store.list_subs().is_empty());
+        eng.usage_due();
+        assert!(Chores::load(eng.store.dir()).told.is_empty());
+        assert_eq!(told(&eng), [""; 0]);
+    }
+
+    /// 正在删（删订阅、恢复备份都拿着引擎锁）的时候轮到看用量：不能给马上就没了的发通知
+    #[test]
+    fn a_sub_being_deleted_is_not_told() {
+        let (_d, eng) = bare(no_service());
+        nearly_used_up(&eng);
+        std::thread::scope(|s| {
+            let deleting = eng.g();
+            let due = s.spawn(|| eng.usage_due());
+            std::thread::sleep(Duration::from_millis(200));
+            eng.store.remove_sub("a");
+            drop(deleting);
+            due.join().unwrap();
+        });
+        assert_eq!(told(&eng), [""; 0]);
+        assert!(eng.chores().saved.told.is_empty());
     }
 
     /// 拉取可能要等几十秒：看护内核的线程不能被它占住
