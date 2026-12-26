@@ -445,6 +445,7 @@ pub fn gateway() -> Option<crate::service::gateway::Sys> {
         run: std::sync::Arc::new(system),
         root: "/proc/sys".into(),
         nics: "/sys/class/net".into(),
+        every: std::time::Duration::from_secs(10),
     })
 }
 
@@ -452,8 +453,17 @@ fn system(args: &[String]) -> Result<String, String> {
     system_within(args, std::time::Duration::from_secs(5))
 }
 
+/// 杀掉的命令交给后台线程回收：卡在不可中断睡眠（等内核里的锁）的进程收到 SIGKILL 也不退，在原地 `wait`
+/// 会一直挂着，而调用方拿着服务的锁。起不了线程就不回收，多一个僵尸进程
+// ponytail: 命令一直卡死时，每调一次多留一个线程和一个子进程（服务的定时核对最快 10 秒一次）。那时内核的网络
+// 部分已经坏了；要设上限就记下没回收完的个数，超过了不再起新命令
+fn reap_later(wait: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().spawn(wait);
+}
+
 /// 跑 `ip`、`nft`、`iptables`：参数原样给程序、不经过 shell，环境清空（不然 `LANG` 会把要认的报错翻译掉）。
-/// 服务拿着锁跑它们：过了 `limit` 还没完（等内核里的锁挂住了）就杀掉、报错，不然之后所有请求都跟着卡住
+/// 服务拿着锁跑它们：过了 `limit` 还没完（等内核里的锁挂住了）就杀掉、不等它退出、直接报错，不然之后所有请求
+/// 都跟着卡住
 fn system_within(args: &[String], limit: std::time::Duration) -> Result<String, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -496,7 +506,9 @@ fn system_within(args: &[String], limit: std::time::Duration) -> Result<String, 
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             r => {
                 let _ = child.kill();
-                let _ = child.wait();
+                reap_later(move || {
+                    let _ = child.wait();
+                });
                 return Err(match r {
                     Err(e) => trf!("无法等 {prog} 结束：{e}", "Cannot wait for {prog}: {e}"),
                     _ => trf!(
@@ -898,6 +910,16 @@ rm -rf '/opt/cantabox'
         let big = run(&["sh", "-c", "yes | head -c 300000"], 5000).unwrap();
         assert_eq!(big.len(), 300000);
         assert!(run(&["no-such-program-x"], 5000).is_err());
+    }
+
+    /// 卡在不可中断睡眠（等内核里的锁）的进程收到 SIGKILL 也不退：回收不能挡着调用方，它拿着服务的锁。
+    /// 测试里造不出这样的进程，用一个迟迟不返回的“等”代替
+    #[test]
+    fn reaping_a_killed_command_does_not_block() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        reap_later(|| std::thread::sleep(Duration::from_secs(3)));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     #[test]

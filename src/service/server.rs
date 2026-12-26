@@ -13,7 +13,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 请求行上限（设计 §4.2）：root 进程不能被同用户程序灌爆内存
 const LINE_LIMIT: u64 = 64 << 20;
@@ -103,10 +103,8 @@ struct Server {
 
 #[derive(Default)]
 struct GwState {
-    /// 服务在退出：之后不再打开旁路由、不再起内核
+    /// 服务在退出：之后不再打开旁路由、不再起内核、不再核对阻断规则
     closing: bool,
-    /// 上次核对阻断规则的时候（见 `check_gateway`）
-    checked: Option<Instant>,
 }
 
 struct Running {
@@ -200,20 +198,18 @@ impl Server {
         }
     }
 
-    /// 旁路由开着时补上被别人删掉的阻断规则（见 `gateway::ensure`）。托盘每隔几秒发一次 Status，
-    /// 借它来查，最多 10 秒一次：每次要跑两条 `ip`。失败只记日志
-    fn check_gateway(&self) {
-        const EVERY: Duration = Duration::from_secs(10);
-        let Some(sys) = &self.o.gateway else {
-            return;
-        };
-        let mut g = self.gateway.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.closing || g.checked.is_some_and(|t| t.elapsed() < EVERY) {
-            return;
-        }
-        g.checked = Some(Instant::now());
-        if let Err(e) = gateway::ensure(sys, &self.o.dir.join(GATEWAY_BACKUP)) {
-            eprintln!("cantabox-gui service: 旁路由的阻断规则没能补上：{e}");
+    /// 定时补上被别人删掉的阻断规则（见 `gateway::ensure`），没有记录时什么都不做；服务要退出了就返回。
+    /// 不靠托盘的请求来触发：托盘没在跑时内核照样在服务里跑着。失败只记日志
+    fn watch_gateway(&self, sys: &gateway::Sys) {
+        loop {
+            std::thread::sleep(sys.every);
+            let g = self.gateway.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.closing {
+                return;
+            }
+            if let Err(e) = gateway::ensure(sys, &self.o.dir.join(GATEWAY_BACKUP)) {
+                eprintln!("cantabox-gui service: 旁路由的阻断规则没能补上：{e}");
+            }
         }
     }
 
@@ -268,10 +264,7 @@ impl Server {
                 Resp::Ok
             }
             // Hello 上面已返回
-            Req::Status | Req::Hello => {
-                self.check_gateway();
-                status_of(k.as_ref())
-            }
+            Req::Status | Req::Hello => status_of(k.as_ref()),
         }
     }
 
@@ -577,6 +570,8 @@ pub fn serve(o: Opts) -> io::Result<Handle> {
     // 旁路由只丢掉上次开机的记录。同一次开机的不还原：服务崩溃被拉起的这一会儿不能放行，托盘接着会发 Start 或 Stop
     if let Some(sys) = &s.o.gateway {
         gateway::forget_stale(sys, &s.o.dir.join(GATEWAY_BACKUP));
+        let (s, sys) = (s.clone(), sys.clone());
+        std::thread::Builder::new().spawn(move || s.watch_gateway(&sys))?;
     }
     std::thread::Builder::new().spawn(move || {
         // ponytail: 每个连接一个线程、没有并发上限，同用户程序开很多连接、各灌 64 MiB 能吃掉不少内存；
@@ -783,6 +778,7 @@ mod tests {
             }),
             nics: gateway::testing::nics_dir(&root),
             root,
+            every: Duration::from_secs(10),
         });
         Lab { fake, seen, port }
     }
@@ -1088,33 +1084,31 @@ mod tests {
         assert!(api(port).alive());
     }
 
-    /// 有旁路由的记录时，托盘定时发的 Status 顺带核对阻断规则（最多 10 秒一次），被别人删掉的补上
+    /// 托盘没在跑时没人发请求：服务自己定时核对，被别人删掉的阻断规则照样补上；服务要退出了就停手
     #[test]
-    fn status_puts_back_rules_someone_removed() {
+    fn the_service_puts_back_rules_by_itself() {
         let (_d, mut o) = testing::opts(PathBuf::from("/nonexistent"));
         let fake = gateway_lab(&mut o).fake;
+        o.gateway.as_mut().unwrap().every = Duration::from_millis(20);
         let sys = o.gateway.clone().unwrap();
         let backup = o.dir.join(GATEWAY_BACKUP);
-        let h = serve(o.clone()).unwrap();
-        let due = || h.0.gateway.lock().unwrap().checked = None;
-        status(&o.socket);
-        assert!(fake.log().is_empty(), "没有记录不跑命令");
-
         gateway::set(&sys, &backup, "eth0").unwrap();
         let full = fake.rules();
+        // 起服务之前删，不跟定时核对抢
         fake.rules.lock().unwrap().clear();
-        due();
-        status(&o.socket);
-        assert_eq!(fake.rules(), full, "补上了");
+        let h = serve(o.clone()).unwrap();
+        let t = std::time::Instant::now();
+        while fake.rules() != full {
+            assert!(t.elapsed() < Duration::from_secs(5), "{:?}", fake.rules());
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
-        // 10 秒之内不再查
+        // 要退出了：旁路由已经还原，记录就算还在（没还原成）也不再加规则
+        h.close_gateway();
+        gateway::set(&sys, &backup, "eth0").unwrap();
         fake.rules.lock().unwrap().clear();
-        fake.log.lock().unwrap().clear();
-        status(&o.socket);
-        assert!(fake.rules().is_empty() && fake.log().is_empty());
-        due();
-        status(&o.socket);
-        assert_eq!(fake.rules(), full);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(fake.rules().is_empty(), "{:?}", fake.rules());
     }
 
     /// 旁路由时局域网入口只开在选定的网卡上

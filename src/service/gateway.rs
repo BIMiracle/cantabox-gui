@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// 跑一条命令（第一项是程序名），成功返回标准输出，失败返回标准错误。参数原样给程序，不经过 shell。测试换成假的
 pub type Run = Arc<dyn Fn(&[String]) -> Result<String, String> + Send + Sync>;
@@ -26,6 +27,8 @@ pub struct Sys {
     pub run: Run,
     pub root: PathBuf,
     pub nics: PathBuf,
+    /// 服务隔多久核对一次阻断规则（测试改短）
+    pub every: Duration,
 }
 
 const FORWARD: &str = "ipv4/ip_forward";
@@ -625,6 +628,7 @@ pub mod testing {
                 run: self.run(),
                 root: self.root.clone(),
                 nics: nics_dir(&self.root),
+                every: Duration::from_secs(10),
             }
         }
 
