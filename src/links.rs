@@ -4,13 +4,19 @@
 use crate::config::relay::FORCED;
 use crate::subscription::{b64_decode, clean, percent_decode};
 use serde_yaml_ng::{Mapping, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 pub struct Converted {
+    /// 只能经 `serde_yaml_ng` 解析、走 `config::to_mihomo` 交给内核，不能原样喂给 mihomo：
+    /// 这里按 YAML 1.2 决定加不加引号，内核还认 1.1 的数字，`1_000` 这样的口令会读成 1000
     pub yaml: String,
     /// 认不出、没转的有几条
     pub skipped: u32,
 }
+
+/// 一份最多这么多个节点：订阅是外来的，不设上限的话内存、界面、自动测速都撑不住
+// ponytail: 超过的算进“跳过”；真有这么大的订阅再调
+const MAX_NODES: usize = 10_000;
 
 /// 认得的协议。`http(s)` 不在里面：单独一个网址是订阅地址
 const SCHEMES: [&str; 17] = [
@@ -48,18 +54,32 @@ fn decoded(s: &str) -> Option<String> {
 pub fn text(body: &str) -> Option<String> {
     // Windows 上存的文件开头可能带 BOM
     let body = body.trim_start_matches('\u{feff}');
-    let known = |t: &str| t.lines().any(|l| scheme(l).is_some());
-    if known(body) {
+    if is_list(body) {
         return Some(body.into());
     }
     let compact: String = body.split_whitespace().collect();
-    decoded(&compact).filter(|plain| known(plain))
+    decoded(&compact).filter(|plain| is_list(plain))
+}
+
+/// 有以链接开头的行，整份又不是别的东西。网页、Clash 或 sing-box 的配置里也可能有这样一行
+/// （说明文字、多行字符串），当链接列表拆就把人家的内容换掉了
+fn is_list(t: &str) -> bool {
+    t.lines().any(|l| scheme(l).is_some()) && !t.trim_start().starts_with('<') && !is_config(t)
+}
+
+fn is_config(t: &str) -> bool {
+    // 别名展开能撑爆内存，数过才能解析；大到被拒的也不会是链接列表
+    crate::config::check_size(t).is_err()
+        || serde_yaml_ng::from_str::<Value>(t).is_ok_and(|v| {
+            let keys = ["proxies", "proxy-providers", "outbounds"];
+            keys.iter().any(|k| v.get(k).is_some())
+        })
 }
 
 pub fn convert(text: &str) -> Result<Converted, String> {
     let (mut nodes, mut names, mut skipped) = (Vec::new(), Vec::new(), 0);
     // 组名、内核自带的出站名不能和节点重
-    let mut taken: HashSet<String> = [
+    let mut taken: HashMap<String, u32> = [
         "PROXY",
         "AUTO",
         "GLOBAL",
@@ -69,7 +89,7 @@ pub fn convert(text: &str) -> Result<Converted, String> {
         "PASS",
         "COMPATIBLE",
     ]
-    .map(String::from)
+    .map(|name| (name.to_string(), 2))
     .into();
     for line in text.lines().map(str::trim) {
         let Some((hint, mut node)) = scheme(line).and_then(|(s, rest)| parse(s, rest)) else {
@@ -77,6 +97,10 @@ pub fn convert(text: &str) -> Result<Converted, String> {
             skipped += u32::from(line.contains("://"));
             continue;
         };
+        if nodes.len() == MAX_NODES {
+            skipped += 1;
+            continue;
+        }
         let mut name = clean(&hint, 64);
         if name.is_empty() {
             let server = node["server"].as_str().unwrap_or_default();
@@ -139,12 +163,18 @@ pub fn convert(text: &str) -> Result<Converted, String> {
     })
 }
 
-/// `name` 没人用就是它，有就在后面加编号；用掉的记下来
-fn unused_name(name: &str, taken: &mut HashSet<String>) -> String {
-    let numbered = (2..).map(|n| format!("{name} {n}"));
-    let mut all = std::iter::once(name.to_string()).chain(numbered);
-    let free = all.find(|n| !taken.contains(n)).unwrap_or_default();
-    taken.insert(free.clone());
+/// `name` 没人用就是它，有就在后面加编号。`taken`：用掉的名字 → 它再重名时从几号试起。
+/// 记着号才不会每次从 2 试起：几万条同名时那是平方级
+fn unused_name(name: &str, taken: &mut HashMap<String, u32>) -> String {
+    let mut free = name.to_string();
+    if let Some(mut n) = taken.get(name).copied() {
+        while taken.contains_key(&free) {
+            free = format!("{name} {n}");
+            n += 1;
+        }
+        taken.insert(name.into(), n);
+    }
+    taken.insert(free.clone(), 2);
     free
 }
 
@@ -311,8 +341,10 @@ fn ss(rest: &str) -> Option<(String, Mapping)> {
     set(&mut m, "udp", true);
     let uot = link.get("uot") == "1" || link.get("udp-over-tcp") == "true";
     flag(&mut m, "udp-over-tcp", uot);
-    // `名称;键=值;…`。没带参数的插件和上游一样当没写
-    if let Some((plugin, args)) = link.get("plugin").split_once(';') {
+    // `名称;键=值;…`。写了插件却拼不出内核要的设置，就整条不要：丢掉插件等于换了一种节点
+    let plugin = link.get("plugin");
+    if !plugin.is_empty() {
+        let (plugin, args) = plugin.split_once(';').unwrap_or((plugin, ""));
         let arg = |key: &str| {
             let mut pairs = args.split(';').filter_map(|kv| kv.split_once('='));
             pairs.find(|(k, _)| *k == key).map_or("", |(_, v)| v)
@@ -320,19 +352,26 @@ fn ss(rest: &str) -> Option<(String, Mapping)> {
         let either = |a, b| Some(arg(a)).filter(|v| !v.is_empty()).unwrap_or(arg(b));
         let mut opts = Mapping::new();
         if plugin.contains("obfs") {
+            let mode = Some(arg("obfs")).filter(|m| matches!(*m, "http" | "tls"))?;
             set(&mut m, "plugin", "obfs");
-            put(&mut opts, "mode", arg("obfs"));
+            set(&mut opts, "mode", mode);
             put(&mut opts, "host", arg("obfs-host"));
         } else if plugin.contains("v2ray-plugin") {
+            // 不写方式就是插件自己的缺省 websocket；别的方式内核不认
+            if !matches!(either("mode", "obfs"), "" | "websocket") {
+                return None;
+            }
             set(&mut m, "plugin", "v2ray-plugin");
-            put(&mut opts, "mode", either("mode", "obfs"));
+            set(&mut opts, "mode", "websocket");
             put(&mut opts, "host", either("host", "obfs-host"));
             put(&mut opts, "path", arg("path"));
             // 上游看整串里有没有 `tls` 三个字，域名里带它也算；这里只认单独的那一项
-            let tls = args.split(';').any(|a| a == "tls" || a == "tls=true");
-            flag(&mut opts, "tls", tls);
+            let on = |a: &str| a == "tls" || a.strip_prefix("tls=").is_some_and(truthy);
+            flag(&mut opts, "tls", args.split(';').any(on));
+        } else {
+            return None;
         }
-        nest(&mut m, "plugin-opts", opts);
+        set(&mut m, "plugin-opts", opts);
     }
     Some((link.name, m))
 }
@@ -495,11 +534,11 @@ fn xray(kind: &str, rest: &str) -> Option<(String, Mapping)> {
 
 /// 两种写法：和 vless 一样的链接，或 v2rayN 的 base64 JSON
 fn vmess(rest: &str) -> Option<(String, Mapping)> {
-    // base64 里没有 `@`
-    if rest.contains('@') {
+    let (body, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    // base64 里没有 `@`；名称里可以有
+    if body.contains('@') {
         return xray("vmess", rest);
     }
-    let (body, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let json = b64_decode(body.trim_end_matches('/'))?;
     let v: serde_json::Value = serde_json::from_slice(&json).ok()?;
     // 端口、aid 有的面板写数字，有的写字符串
@@ -519,12 +558,10 @@ fn vmess(rest: &str) -> Option<(String, Mapping)> {
     set(&mut m, "alterId", get("aid").parse::<u16>().unwrap_or(0));
     let cipher = Some(get("scy")).filter(|c| !c.is_empty());
     set(&mut m, "cipher", cipher.unwrap_or_else(|| "auto".into()));
-    if v["tls"].is_string() {
-        flag(
-            &mut m,
-            "tls",
-            get("tls").to_ascii_lowercase().ends_with("tls"),
-        );
+    // 多数写 `"tls"`，也有面板写布尔
+    let tls = v["tls"] == true || get("tls").to_ascii_lowercase().ends_with("tls");
+    flag(&mut m, "tls", tls);
+    if tls || v["tls"].is_string() {
         list(&mut m, "alpn", &get("alpn"));
     }
     put(&mut m, "servername", &get("sni"));
@@ -1078,6 +1115,11 @@ mod tests {
             "snell://a.example:443?version=4#no-psk",
             "snell://k@a.example:443?version=9#no-such-version",
             "snell://k@a.example#no-port",
+            // 认不出的插件、缺了插件方式的：丢掉插件就成了另一种节点
+            "ss://YWVzLTEyOC1nY206cHc@a.example:443?plugin=shadow-tls%3Bhost%3Dh.example#shadow-tls",
+            "ss://YWVzLTEyOC1nY206cHc@a.example:443?plugin=shadow-tls#shadow-tls-bare",
+            "ss://YWVzLTEyOC1nY206cHc@a.example:443?plugin=obfs-local#obfs-no-mode",
+            "ss://YWVzLTEyOC1nY206cHc@a.example:443?plugin=v2ray-plugin%3Bmode%3Dquic#quic",
         ] {
             let c = convert(&format!("{}\n{bad}", one("x"))).unwrap();
             assert_eq!(c.skipped, 1, "{bad}");
@@ -1096,6 +1138,116 @@ mod tests {
         ] {
             assert!(text(other).is_none(), "{other}");
         }
+        // 别名炸弹不能解析，也不当链接列表
+        let (ones, refs) = ("x,".repeat(1000), "*a,".repeat(1000));
+        assert!(text(&format!("a: &a [{ones}]\nb: [{refs}]\nnote: |\n  ss://x\n")).is_none());
+        // 网页和别的配置里也会有以链接开头的行；整份 base64 过的也一样
+        for other in [
+            "<textarea>\nss://x\n</textarea>",
+            "  <!DOCTYPE html>\nvless://x",
+            "proxies: []\nnote: |\n  ss://x\n",
+            "proxy-providers: {}\nnote: |\n  ss://x\n",
+            "outbounds: []\nnote: |\n  ss://x\n",
+        ] {
+            assert!(text(other).is_none(), "{other}");
+            assert!(text(&b64(other.as_bytes())).is_none(), "base64：{other}");
+        }
+    }
+
+    /// 节点名，按顺序
+    fn names(c: &Converted) -> Vec<String> {
+        let v = yaml(&c.yaml);
+        let nodes = v["proxies"].as_sequence().unwrap().iter();
+        nodes.map(|p| p["name"].as_str().unwrap().into()).collect()
+    }
+
+    /// 组名、内核自带的出站名，节点不能占；带编号的名字被占了就接着往后
+    #[test]
+    fn taken_names_are_numbered() {
+        let one = |name: &str| format!("trojan://pw@a.example:443#{name}");
+        for reserved in [
+            "PROXY",
+            "AUTO",
+            "GLOBAL",
+            "DIRECT",
+            "REJECT",
+            "REJECT-DROP",
+            "PASS",
+            "COMPATIBLE",
+        ] {
+            let c = convert(&one(reserved)).unwrap();
+            assert_eq!(names(&c), [format!("{reserved} 2")]);
+        }
+        let c = convert(&["x 2", "x", "x", "x"].map(one).join("\n")).unwrap();
+        assert_eq!(names(&c), ["x 2", "x", "x 3", "x 4"]);
+    }
+
+    /// 几万条同名的列表不能卡住：每次都从 2 试起是平方级（32000 条实测 19 秒）
+    #[test]
+    fn same_names_stay_quick() {
+        let mut taken = Default::default();
+        let start = std::time::Instant::now();
+        let mut last = String::new();
+        for i in 0..20_000 {
+            last = unused_name("同名", &mut taken);
+            assert!(start.elapsed().as_secs() < 10, "10 秒只起了 {i} 个名字");
+        }
+        assert_eq!(last, "同名 20000");
+    }
+
+    #[test]
+    fn at_most_ten_thousand_nodes() {
+        let lines: Vec<_> = (0..10_001)
+            .map(|i| format!("trojan://pw@a.example:443#n{i}"))
+            .collect();
+        for (count, skipped) in [(10_000, 0), (10_001, 1)] {
+            let c = convert(&lines[..count].join("\n")).unwrap();
+            assert_eq!((names(&c).len(), c.skipped), (10_000, skipped));
+        }
+    }
+
+    /// `tls` 单独写、写 `=1`、写 `=true` 都算开；没写方式的是 v2ray-plugin 自己的缺省 websocket
+    #[test]
+    fn v2ray_plugin_spellings() {
+        for (args, want) in [
+            ("%3Btls", "{mode: websocket, tls: true}"),
+            ("%3Btls%3D1", "{mode: websocket, tls: true}"),
+            ("%3Btls%3Dtrue", "{mode: websocket, tls: true}"),
+            ("%3Btls%3D0", "{mode: websocket}"),
+            ("", "{mode: websocket}"),
+        ] {
+            let link = format!("ss://YWVzLTEyOC1nY206cHc@a.example:443?plugin=v2ray-plugin{args}");
+            let node = yaml(&convert(&link).unwrap().yaml)["proxies"][0].clone();
+            assert_eq!(node["plugin"].as_str(), Some("v2ray-plugin"), "{args}");
+            assert_eq!(node["plugin-opts"], yaml(want), "{args}");
+        }
+    }
+
+    #[test]
+    fn vmess_json_tls_can_be_a_bool_and_the_name_can_have_an_at() {
+        let node = |tls: &str, fragment: &str| {
+            let json = format!(
+                r#"{{"add":"a.example","port":443,"id":"{UUID}","tls":{tls},"alpn":"h2"}}"#
+            );
+            let c = convert(&format!("vmess://{}{fragment}", b64(json.as_bytes()))).unwrap();
+            yaml(&c.yaml)["proxies"][0].clone()
+        };
+        let on = node("true", "#me@home");
+        assert_eq!(on["name"].as_str(), Some("me@home"));
+        assert_eq!(on["tls"], Value::from(true));
+        assert_eq!(on["alpn"], yaml("[h2]"));
+        assert!(node("false", "").get("tls").is_none());
+    }
+
+    /// 转出来的是 YAML 1.2：`1_000` 不带引号，交给内核前要经 `to_mihomo` 写成字符串
+    #[test]
+    fn number_like_passwords_stay_strings() {
+        let c = convert("trojan://1_000@a.example:443").unwrap();
+        let relay = crate::config::relay::RelayParams::fresh();
+        let (settings, params) = (Default::default(), Default::default());
+        let built = crate::config::build_cantabox(&c.yaml, &settings, &params, &relay).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&built.mihomo).unwrap();
+        assert_eq!(v["proxies"][0]["password"], "1_000");
     }
 
     /// 上面全部节点转出来的配置，按应用里走的路（CantaBox 类型）生成后过两个真内核的自检
