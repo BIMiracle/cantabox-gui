@@ -515,7 +515,13 @@ impl Engine {
         {
             let mut c = self.chores();
             let all = c.saved.told.len();
-            let kept = |key: &str| subs.iter().any(|m| key.split('/').next() == Some(&m.id));
+            // 看文件在不在，不看列表：这一次读不出来的也还在
+            let dir = self.store.dir().join("subs");
+            let kept = |key: &str| {
+                let id = key.split('/').next().unwrap_or_default();
+                let file = dir.join(id).with_extension("json");
+                file.try_exists().unwrap_or(true)
+            };
             c.saved.told.retain(|key, _| kept(key));
             if c.saved.told.len() != all {
                 self.save_chores(&c);
@@ -949,6 +955,18 @@ mod tests {
         eng.usage_due();
         assert!(Chores::load(eng.store.dir()).told.is_empty());
         assert_eq!(told(&eng), [""; 0]);
+    }
+
+    /// 订阅文件这一次读不出来（被杀毒软件占着之类）不等于删了：记录留着，不然下一轮全部重说
+    #[test]
+    fn a_sub_that_cannot_be_read_keeps_what_was_told() {
+        let (_d, eng) = bare(no_service());
+        nearly_used_up(&eng);
+        eng.usage_due();
+        assert_eq!(told(&eng).len(), 1);
+        std::fs::write(eng.store.dir().join("subs/a.json"), "{").unwrap();
+        eng.usage_due();
+        assert!(!Chores::load(eng.store.dir()).told.is_empty());
     }
 
     /// 正在删（删订阅、恢复备份都拿着引擎锁）的时候轮到看用量：不能给马上就没了的发通知

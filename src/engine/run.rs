@@ -443,6 +443,9 @@ impl Engine {
         // 刚唤醒：挂钟走了而单调时钟没走（macOS/Linux 的单调时钟睡眠时暂停）
         let slept = g.tick_at.1.duration_since(wall).unwrap_or_default()
             > mono.elapsed() + Duration::from_secs(5);
+        if slept {
+            g.quit_quiet_until = None; // `Instant` 睡眠时不走：睡前的提醒不能压住唤醒后的崩溃
+        }
         let s = self.store.load_settings();
         let has_bin = s
             .active
@@ -988,6 +991,9 @@ mod tests {
         assert!(until > Instant::now() + Duration::from_secs(9 * 60));
         t.eng.g().quit_quiet_until = Some(Instant::now()); // 时候到了
         assert_eq!([crash(), crash()], [1, 0]);
+        // 睡过一觉（挂钟走了而单调时钟没走）：唤醒后的头一次崩溃不能被睡前那条压掉
+        t.eng.g().tick_at.1 = SystemTime::now() - Duration::from_secs(3600);
+        assert_eq!(crash(), 1);
     }
 
     /// 以前跑起来过，这次开机却没起来：人多半不在看，要说一次。没用过的、没有订阅的不说，
