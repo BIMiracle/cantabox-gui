@@ -256,6 +256,8 @@ pub fn set(sys: &Sys, backup: &Path, dev: &str) -> Result<(), String> {
         Some(r) if r.dev == dev => r,
         old => {
             if old.is_some() {
+                // 查不了就别动旧的：下面查新的要等旧规则删掉以后，那时才报错，服务里留着的旧内核就没有阻断规则了
+                ours_left(sys)?;
                 restore(sys, backup)?;
             }
             let mut saved = snapshot(&sys.root)?;
@@ -1013,6 +1015,16 @@ mod tests {
                 f.log()
             );
         }
+
+        // 换网卡时查不了：旧网卡的记录和阻断规则原样留着，服务里的旧内核还在跑
+        let (_d, root, f, backup) = fake(&["eth0", "wlan0"], true);
+        set(&f.sys(), &backup, "eth0").unwrap();
+        let (before, rules) = (tree(&root), f.rules());
+        *f.fail.lock().unwrap() = Some("rule show".into());
+        assert!(set(&f.sys(), &backup, "wlan0").is_err());
+        assert_eq!(f.rules(), rules);
+        assert_eq!(tree(&root), before);
+        assert_eq!(load(&root, &backup).unwrap().unwrap().dev, "eth0");
     }
 
     /// 别人删了阻断规则（systemd-networkd 重新配置网卡时删不是它加的）：有记录就补上；规则在就不动，
@@ -1124,8 +1136,8 @@ mod tests {
         assert!(
             log[..first_add]
                 .iter()
-                .all(|l| (l.contains(" del ") || l.contains(" show ")) && l.ends_with("| 0")),
-            "先把旧的还原了：{log:?}"
+                .all(|l| l.contains(" show ") || (l.contains(" del ") && l.ends_with("| 0"))),
+            "先把旧的还原了，删规则时转发已经关了（查询不改东西，什么时候都行）：{log:?}"
         );
         assert!(
             log[first_add..].iter().all(|l| l.ends_with("| 0")),
