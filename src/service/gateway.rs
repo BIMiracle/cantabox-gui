@@ -249,8 +249,18 @@ fn ours_left(sys: &Sys) -> Result<bool, String> {
 }
 
 /// 打开旁路由，或换内核时再打开一次。同一次开机里已经开着同一块网卡：原值不重记（内核已经改过一些了），
-/// 只补上缺的规则；换了网卡先把旧的还原。有一步做不成就整个还原，返回错误
+/// 只补上缺的规则；换了网卡先把旧的还原。有一步做不成就整个还原，返回错误；原来开着的网卡再装回去
 pub fn set(sys: &Sys, backup: &Path, dev: &str) -> Result<(), String> {
+    let old = load(&sys.root, backup)?.map(|r| r.dev);
+    set_dev(sys, backup, dev).inspect_err(|_| {
+        // 换网卡做到一半时旧网卡的开关已经还原、规则已经删了，而旧内核还按旧网卡在跑（内核没在跑时本该挡着）
+        if let Some(old) = old {
+            let _ = set_dev(sys, backup, &old);
+        }
+    })
+}
+
+fn set_dev(sys: &Sys, backup: &Path, dev: &str) -> Result<(), String> {
     check_dev(&sys.root, dev)?;
     let rec = match load(&sys.root, backup)? {
         Some(r) if r.dev == dev => r,
@@ -1025,6 +1035,25 @@ mod tests {
         assert_eq!(f.rules(), rules);
         assert_eq!(tree(&root), before);
         assert_eq!(load(&root, &backup).unwrap().unwrap().dev, "eth0");
+    }
+
+    /// 换网卡做到一半失败：旧网卡的开关已经还原、规则已经删了，而旧内核还按旧网卡在跑，要装回去
+    #[test]
+    fn a_failed_switch_puts_the_old_nic_back() {
+        let (_d, root, f, backup) = fake(&["eth0", "wlan0"], true);
+        // 本来就在转发的机器规则按网卡写，分得清是哪块的
+        forwarding(&root);
+        let before = tree(&root);
+        set(&f.sys(), &backup, "eth0").unwrap();
+        let rules = specs(&f);
+        *f.fail.lock().unwrap() = Some("iif wlan0".into());
+        assert!(set(&f.sys(), &backup, "wlan0").is_err());
+        assert_eq!(specs(&f), rules);
+        assert_eq!(load(&root, &backup).unwrap().unwrap().dev, "eth0");
+        *f.fail.lock().unwrap() = None;
+        restore(&f.sys(), &backup).unwrap();
+        assert_eq!(tree(&root), before);
+        assert!(f.rules().is_empty());
     }
 
     /// 别人删了阻断规则（systemd-networkd 重新配置网卡时删不是它加的）：有记录就补上；规则在就不动，
