@@ -3,18 +3,32 @@ use super::{Engine, Inner};
 use crate::config;
 use crate::kernel::{self, Flavor};
 use crate::store::{PortKind, check_bypass, check_ports};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 impl Engine {
     pub(super) fn set_proxy(&self, g: &mut Inner, on: bool) -> Result<(), String> {
         let s = self.store.load_settings();
-        let mut port = s.mixed_port;
-        if !on {
-            port = g.sysproxy_port.unwrap_or(port);
-        }
-        let r = (self.proxy.set)(port, on, &s.proxy_bypass);
-        if r.is_ok() {
-            g.sysproxy_port = on.then_some(port);
+        let r = {
+            let mut applied = self.sysproxy_port();
+            if on && self.quitting.load(Relaxed) {
+                return Ok(());
+            }
+            let port = applied.filter(|_| !on).unwrap_or(s.mixed_port);
+            let r = (self.proxy.set)(port, on, &s.proxy_bypass);
+            if r.is_ok() {
+                *applied = on.then_some(port);
+            }
+            r
+        };
+        match &r {
+            Ok(()) => {
+                if !g.watch.gave_up {
+                    g.proxy_error = None;
+                }
+            }
+            // 流量没按设置走，状态里要看得出来；`watch_proxy` 会再试
+            Err(e) => g.proxy_error = Some(e.clone()),
         }
         self.persist_run(g);
         r
@@ -23,10 +37,13 @@ impl Engine {
     /// 系统代理开着就按现在的设置再设一遍。`after_start` 只在开关状态变化时动它，
     /// 混合端口、绕过名单变了要自己来
     pub(super) fn resync_proxy(&self, g: &mut Inner) -> Result<(), String> {
-        match g.sysproxy_port {
-            Some(_) => self.set_proxy(g, true),
-            None => Ok(()),
-        }
+        let on = self.sysproxy_port().is_some();
+        if on { self.set_proxy(g, true) } else { Ok(()) }
+    }
+
+    /// 上次没设成，要再试。已经停手的等用户自己来
+    pub(super) fn proxy_failed(g: &Inner) -> bool {
+        g.proxy_error.is_some() && !g.watch.gave_up
     }
 
     /// 换一个入口端口（4c 设计 §3、7b 设计 §2.3），0 = 关。先查占用再动内核，免得白断一次连接；
@@ -109,28 +126,32 @@ impl Engine {
         self.resync_proxy(&mut self.g())
     }
 
-    /// 系统代理被改掉就按需要设回去（7b 设计 §2.1）。托盘每 10 秒在单独的线程里调一次：
+    /// 上次没设成的再设一遍，被改掉的按需要设回去（7b 设计 §2.1）。托盘每 10 秒在单独的线程里调一次：
     /// 读现状要等外部命令，不能耽误看护内核，也不能拿着引擎锁读
     pub fn watch_proxy(&self) {
-        let port = {
-            let g = self.g();
-            g.sysproxy_port.filter(|_| !g.watch.gave_up)
+        let (port, guard) = {
+            let mut g = self.g();
+            let s = self.store.load_settings();
+            let want = s.system_proxy.then_some(s.mixed_port);
+            // 内核没在跑时不能开，由 `after_start` 来
+            let wrong = !g.watch.gave_up && *self.sysproxy_port() != want;
+            if (wrong || Self::proxy_failed(&g)) && (!s.system_proxy || Self::running(&mut g)) {
+                let _ = self.set_proxy(&mut g, s.system_proxy);
+                return;
+            }
+            let port = *self.sysproxy_port();
+            (port.filter(|_| !g.watch.gave_up), s.proxy_guard)
         };
         let Some(port) = port else { return };
-        let guard = self.store.load_settings().proxy_guard;
         let Some(now) = (self.proxy.now)(port, guard) else {
             return;
         };
         let mut g = self.g();
-        if g.sysproxy_port != Some(port) {
+        if *self.sysproxy_port() != Some(port) {
             return; // 读的时候刚关掉或换了端口
         }
-        let again = g.watch.check(&now, guard, Instant::now());
-        if again || now.ours {
-            g.proxy_error = None;
-        }
-        if again && let Err(e) = self.set_proxy(&mut g, true) {
-            g.proxy_error = Some(e);
+        if g.watch.check(&now, guard, Instant::now()) {
+            let _ = self.set_proxy(&mut g, true);
         }
         if g.watch.gave_up {
             let e = tr!(
@@ -266,7 +287,10 @@ mod tests {
         let Some(t) = t() else { return };
         let lan = |t: &T| {
             let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
-            (t.eng.status().allow_lan, good.contains("allow-lan: true"))
+            (
+                t.eng.status().allow_lan,
+                config::entries(Flavor::Mihomo, &good)[0].lan,
+            )
         };
         // 没有订阅时只记设置
         t.eng.set_allow_lan(true).unwrap();
@@ -305,7 +329,7 @@ mod tests {
         let bin = t.store.dir().join("no-lan-mihomo");
         let real = crate::platform::sh_quote(&t.bin.to_string_lossy());
         let script = format!(
-            "#!/bin/sh\n[ \"$1\" = -d ] && grep -q '^allow-lan: true$' \"$4\" && exit 1\nexec {real} \"$@\"\n"
+            "#!/bin/sh\n[ \"$1\" = -d ] && grep -q '\"allow-lan\": true' \"$4\" && exit 1\nexec {real} \"$@\"\n"
         );
         std::fs::write(&bin, script).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -479,6 +503,73 @@ mod tests {
         assert!(!t.eng.status().running);
     }
 
+    /// 系统代理没设上：流量全在直连，不能显示成在用。过一会自己再试，设上了错误就没了
+    #[test]
+    fn failed_system_proxy_is_reported_and_retried() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let Some(mut t) = t() else { return };
+        let deny = Arc::new(AtomicBool::new(true));
+        let engine = |t: &T| {
+            let deny = deny.clone();
+            let calls = t.calls.clone();
+            Engine::with(
+                t.store.clone(),
+                Ok(t.bin.clone()),
+                Err("测试里不用 sing-box".into()),
+                ProxyCtl::fake(move |port, on| {
+                    if deny.load(Relaxed) {
+                        return Err("模拟没设上".into());
+                    }
+                    calls.lock().unwrap().push((port, on));
+                    Ok(())
+                }),
+                ServiceCfg::noop(t.store.dir().join("no-service.sock")),
+            )
+        };
+        t.eng = engine(&t);
+        let works = |t: &T| crate::ui::model::proxy_works(&t.eng.status());
+        let error = |t: &T| t.eng.status().proxy_error;
+        let failed = || Some("模拟没设上".to_string());
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+
+        // 拨开关时没设上：当场报错，状态也要一直看得出来
+        assert!(t.eng.set_system_proxy(true).is_err());
+        assert_eq!((works(&t), error(&t)), (false, failed()));
+        t.eng.watch_proxy();
+        assert_eq!((works(&t), error(&t)), (false, failed()));
+
+        // 启动时没设上
+        t.eng.shutdown();
+        t.eng = engine(&t);
+        t.eng.start().unwrap();
+        assert_eq!((works(&t), error(&t)), (false, failed()));
+        deny.store(false, Relaxed);
+        t.eng.watch_proxy();
+        assert_eq!((works(&t), error(&t)), (true, None));
+
+        // 换了端口却没跟过去：系统代理还指着旧端口，那里已经没有人了
+        deny.store(true, Relaxed);
+        let old = t.store.load_settings().mixed_port;
+        t.eng.set_port(PortKind::Mixed, free_port()).unwrap();
+        assert_eq!((works(&t), error(&t)), (false, failed()));
+        deny.store(false, Relaxed);
+        t.eng.watch_proxy();
+        let new = t.store.load_settings().mixed_port;
+        assert_ne!(new, old);
+        assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, true)));
+        assert!(works(&t));
+
+        // 没关掉：接着试，不能当成已经关了
+        deny.store(true, Relaxed);
+        assert!(t.eng.set_system_proxy(false).is_err());
+        assert_eq!(error(&t), failed());
+        deny.store(false, Relaxed);
+        t.eng.watch_proxy();
+        assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, false)));
+        assert_eq!(error(&t), None);
+    }
+
     /// 注销、关机时系统只给几秒，所以先关代理再停内核；没关成就留着记录，下次启动再关
     #[test]
     fn shutdown_turns_proxy_off_first_and_remembers_failure() {
@@ -512,6 +603,37 @@ mod tests {
         let e2 = Down(engine_on(&t.store, &t.bin, &t.calls));
         e2.start().unwrap();
         assert!(!t.calls.lock().unwrap()[0].1, "先把上次没关成的关掉");
+    }
+
+    /// 正在起内核、重载时引擎锁一拿就是几十秒，注销、关机等不了：先不等它把代理关掉。
+    /// 等着的时候被杀，记录里也得是关着的，不然下次启动以为已经设好；那边做完也不能又打开
+    #[test]
+    fn proxy_goes_off_while_the_engine_is_busy() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        t.eng.set_system_proxy(true).unwrap();
+        let mut busy = t.eng.g();
+        let e = t.eng.clone();
+        let quit = std::thread::spawn(move || e.shutdown());
+        let off = || !t.calls.lock().unwrap().last().unwrap().1;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !off() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let went_off = off();
+        std::thread::sleep(Duration::from_millis(100));
+        let run = t.store.load_run().unwrap();
+        let _ = t.eng.set_proxy(&mut busy, true);
+        let stayed_off = off();
+        drop(busy);
+        quit.join().unwrap();
+        assert!(went_off && stayed_off, "{went_off} {stayed_off}");
+        assert!(run.pid != 0 && !run.proxy_applied && run.proxy_port.is_none());
+        assert!(t.store.load_run().is_none());
+        // 退出做完就不再拦：下一次起来照常开
+        t.eng.start().unwrap();
+        assert!(!off());
     }
 
     /// 看护系统代理（7b 设计 §2.1）。假的系统代理记下每次设的（端口, 名单），读的次数单独数

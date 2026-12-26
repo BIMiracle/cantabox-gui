@@ -16,9 +16,10 @@ pub struct ProxyCtl {
 }
 
 impl ProxyCtl {
-    pub(super) fn system() -> ProxyCtl {
+    pub(super) fn system(store: &Store) -> ProxyCtl {
+        let saved = store.dir().join("pac.json");
         ProxyCtl {
-            set: Box::new(sysproxy::set),
+            set: Box::new(move |port, on, bypass| sysproxy::set(&saved, port, on, bypass)),
             now: Box::new(sysproxy::now),
         }
     }

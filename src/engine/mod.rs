@@ -30,6 +30,7 @@ use host::host;
 use rules::Undo;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subs::ImportSlot;
@@ -70,11 +71,10 @@ struct Inner {
     custom_seen: Custom,
     params: Option<RunParams>,
     error: Option<Fault>,
-    /// 我们把系统代理设到了哪个端口，None = 没设（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）。
-    /// 关的时候要按它关：设置里的混合端口可能已经改了
-    sysproxy_port: Option<u16>,
+    /// `start` 跑过了。没跑过时 run.json 还是上次的，没人看过
+    started: bool,
     watch: sysproxy::Watch,
-    /// 看护系统代理时设不回去的原因
+    /// 系统代理没按设置开、关成的原因，或已经停手不再设
     proxy_error: Option<String>,
     tick_at: (Instant, SystemTime),
     /// 上次自动测速
@@ -134,6 +134,12 @@ pub struct Engine {
     /// 等用户确认的链接，只留最后一个。单独一把锁：UI 线程写它，不能去等引擎锁
     import: Mutex<ImportSlot>,
     chores: Mutex<ChoreState>,
+    /// 我们把系统代理设到了哪个端口，None = 没设（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）。
+    /// 关的时候要按它关：设置里的混合端口可能已经改了。单独一把锁，在引擎锁之后拿：
+    /// 退出时不能等引擎锁（见 `shutdown`）。改系统代理、写 run.json 时一直拿着，两边才不会错开
+    sysproxy_port: Mutex<Option<u16>>,
+    /// 正在退出：代理已经关了，手上的活做完也不能再打开
+    quitting: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -149,7 +155,7 @@ impl Engine {
         // 找不到 sing-box 不算错：只有订阅里真有中转节点时才需要它
         let singbox = kernel::find_binary(Flavor::SingBox, &store);
         let dev = crate::platform::dev_instance();
-        let (proxy, svc) = host(&store, dev, ProxyCtl::system());
+        let (proxy, svc) = host(&store, dev, ProxyCtl::system(&store));
         let e = Self::with(store, bin, singbox, proxy, svc);
         let _ = e.lan.set(Box::new(crate::platform::lan_addrs));
         let _ = e.kind.set(upgrade::Kind::current());
@@ -177,7 +183,7 @@ impl Engine {
             custom_seen: Custom::default(),
             params: None,
             error: None,
-            sysproxy_port: None,
+            started: false,
             watch: Default::default(),
             proxy_error: None,
             tick_at: (Instant::now(), SystemTime::now()),
@@ -208,12 +214,18 @@ impl Engine {
             hotkey_errors: Mutex::default(),
             import: Mutex::default(),
             chores: Mutex::new(chores),
+            sysproxy_port: Mutex::default(),
+            quitting: AtomicBool::new(false),
             inner: Mutex::new(inner),
         })
     }
 
     fn g(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sysproxy_port(&self) -> MutexGuard<'_, Option<u16>> {
+        self.sysproxy_port.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn path(&self, f: Flavor) -> Result<PathBuf, String> {

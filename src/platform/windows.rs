@@ -143,13 +143,66 @@ pub fn reg_get_sz(key: &str, name: &str) -> Option<String> {
 /// 读 `HKCU\<key>` 下的一个整数，读不到是 None
 #[cfg(windows)]
 pub fn reg_get_dword(key: &str, name: &str) -> Option<u32> {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    reg_dword(
+        windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+        key,
+        name,
+    )
+}
+
+/// 进程什么时候起的（1601 年起的 100 纳秒数）。没有这个进程、已经死了是 None
+#[cfg(windows)]
+pub fn process_started(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: 句柄只在这里用，`OwnedHandle` 负责关；几个输出都是本地变量
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle::from_raw_handle(handle);
+        let (mut code, mut t) = (0, [FILETIME::default(); 4]);
+        let [created, exited, kernel, user] = &mut t;
+        let ok = GetExitCodeProcess(handle.as_raw_handle(), &mut code) != 0
+            && GetProcessTimes(handle.as_raw_handle(), created, exited, kernel, user) != 0;
+        let started = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
+        // 有人还拿着句柄的话，死了的也打得开
+        (ok && code == STILL_ACTIVE as u32).then_some(started)
+    }
+}
+
+/// 系统禁用了 IPv6：TUN 网卡加不上 IPv6 地址
+#[cfg(windows)]
+pub fn no_ipv6() -> bool {
+    ipv6_off(reg_dword(
+        windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters",
+        "DisabledComponents",
+    ))
+}
+
+/// 微软文档里 0x10 这一位管隧道（6to4、Teredo 这类）以外的所有网卡；缺省没有这个值
+fn ipv6_off(disabled_components: Option<u32>) -> bool {
+    disabled_components.is_some_and(|n| n & 0x10 != 0)
+}
+
+#[cfg(windows)]
+fn reg_dword(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    key: &str,
+    name: &str,
+) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{RRF_RT_REG_DWORD, RegGetValueW};
     let (key, name) = (wide(key), wide(name));
     let (mut n, mut bytes) = (0u32, 4u32);
     // SAFETY: 名字都以 0 结尾；`bytes` 是 `n` 的字节长度
     let code = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             key.as_ptr(),
             name.as_ptr(),
             RRF_RT_REG_DWORD,
@@ -207,18 +260,27 @@ pub fn reg_set(key: &str, name: &str, value: Reg) -> u32 {
     }
 }
 
+/// 删 `HKCU\<key>` 下的一个值，返回 Windows 错误码。本来就没有也算删掉了
+#[cfg(windows)]
+pub fn reg_delete(key: &str, name: &str) -> u32 {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW};
+    let (key, name) = (wide(key), wide(name));
+    // SAFETY: 两个字符串都以 0 结尾
+    match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) } {
+        ERROR_FILE_NOT_FOUND => 0,
+        code => code,
+    }
+}
+
 #[cfg(windows)]
 pub fn set_autostart(exe: &str, on: bool) -> Result<(), String> {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW};
     let code = if on {
         reg_set(RUN_KEY, "CantaBox", Reg::Sz(&run_value(exe)))
     } else {
-        let (key, name) = (wide(RUN_KEY), wide("CantaBox"));
-        // SAFETY: 两个字符串都以 0 结尾
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) }
+        reg_delete(RUN_KEY, "CantaBox")
     };
-    // 2 = ERROR_FILE_NOT_FOUND：关的时候本来就没有
-    if code == 0 || (!on && code == 2) {
+    if code == 0 {
         Ok(())
     } else {
         Err(trf!(
@@ -847,6 +909,82 @@ pub fn pipe_security(
     interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&sddl)
 }
 
+/// 连上的管道是不是该建它的人建的。管道名谁先占就是谁的：本机另一个用户抢先建了同名的，
+/// 带节点密码的配置、窗口的令牌就会发给他。属主是 SYSTEM 或管理员的，普通用户造不出来；
+/// `mine` = 托盘自己的管道，属主还可以是当前用户
+#[cfg(windows)]
+pub fn check_pipe_owner(
+    conn: &interprocess::local_socket::Stream,
+    mine: bool,
+) -> std::io::Result<()> {
+    use interprocess::local_socket::Stream;
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetTokenInformation,
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let Stream::NamedPipe(pipe) = conn;
+    let pipe = pipe.inner().as_handle().as_raw_handle();
+    let done = |ok| {
+        if ok == 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    // 两样都是一个小结构加一个 SID（最长 68 字节）；按 u64 要，对齐才够
+    let (mut sd, mut token_user) = ([0u64; 32], [0u64; 32]);
+    let size = size_of_val(&sd) as u32;
+    let (mut owner, mut n, mut defaulted) = (std::ptr::null_mut(), 0, 0);
+    // SAFETY: 缓冲区大小如实给，写成了才读；`owner`、`me` 指向上面两个数组里，它们活到函数结束
+    let trusted = unsafe {
+        let sd = sd.as_mut_ptr().cast();
+        done(GetKernelObjectSecurity(
+            pipe,
+            OWNER_SECURITY_INFORMATION,
+            sd,
+            size,
+            &mut n,
+        ))?;
+        done(GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted))?;
+        let system = !owner.is_null()
+            && [WinLocalSystemSid, WinBuiltinAdministratorsSid]
+                .into_iter()
+                .any(|known| IsWellKnownSid(owner, known) != 0);
+        system
+            || mine && !owner.is_null() && {
+                let mut token = std::ptr::null_mut();
+                done(OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY,
+                    &mut token,
+                ))?;
+                let token = OwnedHandle::from_raw_handle(token);
+                let buf = token_user.as_mut_ptr();
+                done(GetTokenInformation(
+                    token.as_raw_handle(),
+                    TokenUser,
+                    buf.cast(),
+                    size,
+                    &mut n,
+                ))?;
+                let me = (*buf.cast::<TOKEN_USER>()).User.Sid;
+                EqualSid(owner, me) != 0
+            }
+    };
+    if trusted {
+        return Ok(());
+    }
+    let e = tr!(
+        "管道是本机另一个用户建的",
+        "the pipe was created by another user of this computer"
+    );
+    Err(Error::new(ErrorKind::PermissionDenied, e))
+}
+
 /// 把内核放进 Job Object（`KILL_ON_JOB_CLOSE`）：Windows 不会在父进程死后清子进程，
 /// 服务被杀或崩溃时 root 的 TUN 内核会一直留着；放进 Job 后，服务进程的句柄一关系统就终止内核。
 /// 绑不上就报错、不让内核留着：宁可 TUN 起不来，也不要一个没人管的 SYSTEM 内核
@@ -1023,6 +1161,30 @@ mod scm {
 mod tests {
     use super::*;
 
+    /// 服务的管道只认 SYSTEM、管理员建的；托盘的还认自己建的
+    #[cfg(windows)]
+    #[test]
+    fn pipes_of_other_users_are_refused() {
+        use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Stream, prelude::*};
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
+        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+        let me = current_owner().unwrap();
+        // 属主写明是自己：以管理员身份跑测试时缺省是管理员组
+        let sddl = format!("O:{me}{}", pipe_sddl(&me));
+        let sddl = widestring::U16CString::from_str(sddl).unwrap();
+        let name = format!("cantabox-test-owner-{}", std::process::id());
+        let name = name.to_ns_name::<GenericNamespaced>().unwrap();
+        let _listener = ListenerOptions::new()
+            .name(name.borrow())
+            .security_descriptor(SecurityDescriptor::deserialize(&sddl).unwrap())
+            .create_sync()
+            .unwrap();
+        let conn = Stream::connect(name).unwrap();
+        check_pipe_owner(&conn, true).unwrap();
+        let e = check_pipe_owner(&conn, false).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
     /// 真的发一次会话结束消息：取消的注销不算，确定要结束才调
     #[cfg(windows)]
     #[test]
@@ -1053,6 +1215,24 @@ mod tests {
         assert_eq!(CALLS.load(Ordering::SeqCst), 0, "注销被取消");
         send(WM_ENDSESSION, 1);
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ipv6_off_cases() {
+        for (value, off) in [
+            (None, false),
+            (Some(0), false),
+            // 只是优先用 IPv4
+            (Some(0x20), false),
+            // 只关隧道接口
+            (Some(0x01), false),
+            (Some(0x10), true),
+            (Some(0x11), true),
+            (Some(0xff), true),
+            (Some(u32::MAX), true),
+        ] {
+            assert_eq!(ipv6_off(value), off, "{value:?}");
+        }
     }
 
     /// 只写自己的测试键，不碰真的系统代理

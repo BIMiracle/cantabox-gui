@@ -301,6 +301,14 @@ pub fn check(bytes: &[u8]) -> Result<Backup, String> {
     Ok(b)
 }
 
+/// 恢复写到一半失败时，按刚才 `export` 的换回去。自己导出的不用查：本机的覆写写坏了 `check` 会不收
+pub fn undo(store: &Store, before: &[u8]) -> Result<(), String> {
+    write(
+        store,
+        &serde_json::from_slice(before).map_err(|e| e.to_string())?,
+    )
+}
+
 /// 整个覆盖数据目录里的订阅、覆写、设置、脚本。系统代理与 TUN 改的是整台机器，局域网访问没有密码：
 /// 保持本机现状，别人给的备份不能替用户打开
 pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
@@ -328,7 +336,9 @@ pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
         },
     }
     for (id, text) in &b.scripts {
-        let path = store.script_file(id).expect("check 查过编号");
+        let path = store
+            .script_file(id)
+            .expect("check 查过编号，自己导出的本来就合格");
         write_private(&path, text.as_bytes()).map_err(write_err)?;
     }
     let local = store.load_settings();

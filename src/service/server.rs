@@ -6,6 +6,7 @@ use super::harden::{check_control, harden};
 use super::{Opts, PROTO, Req, Resp, name, sysdns};
 use crate::config::RunParams;
 use crate::kernel::{self, Flavor, Kernel};
+use crate::platform;
 use crate::store::write_private;
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Stream, prelude::*};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -15,7 +16,7 @@ use std::time::Duration;
 
 /// 请求行上限（设计 §4.2）：root 进程不能被同用户程序灌爆内存
 const LINE_LIMIT: u64 = 64 << 20;
-/// 单份配置上限：`harden` 解析 YAML 时别名展开会放大内存，先挡住大块输入
+/// 单份配置上限：解析成树后比原文大得多，先挡住大块输入
 const CONFIG_LIMIT: usize = 16 << 20;
 /// 原系统 DNS 的备份，放服务目录里
 const DNS_BACKUP: &str = "dns.json";
@@ -49,7 +50,7 @@ fn strip_tun(f: Flavor, body: &str) -> Result<String, String> {
             if let Some(m) = v.as_mapping_mut() {
                 m.remove("tun");
             }
-            serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())
+            crate::config::to_mihomo(&v)
         }
         Flavor::SingBox => {
             let mut v: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
@@ -170,13 +171,20 @@ impl Server {
         port: u16,
         secret: &str,
     ) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-        // ponytail: 16 MiB 挡住大块输入，但 harden 解析 YAML 时别名展开仍能把它放大到很多内存。
+        // ponytail: 别名展开由 harden 自己挡（`config::check_size`），但 16 MiB 没有别名的小节点照样能占掉 1 GB 左右。
         // 只是同用户自己打自己（服务被杀后 launchd KeepAlive 会拉起）；要根治就在限内存的子进程里解析
         if config.len() > CONFIG_LIMIT {
             return Err(tr!("配置超过 16 MiB", "The config is larger than 16 MiB").into());
         }
         // 局域网地址自己查，不用调用方给的
-        let mut body = harden(f, config, port, secret, &crate::platform::lan_addrs())?;
+        let mut body = harden(
+            f,
+            config,
+            port,
+            secret,
+            &platform::lan_addrs(),
+            platform::no_ipv6(),
+        )?;
         if self.o.no_tun {
             body = strip_tun(f, &body)?;
         }
@@ -467,6 +475,10 @@ mod tests {
     }
 
     fn mihomo_cfg(port: u16, secret: &str, tun: bool) -> String {
+        mihomo_sub("proxies: []\nrules: []\n", port, secret, tun)
+    }
+
+    fn mihomo_sub(sub: &str, port: u16, secret: &str, tun: bool) -> String {
         let s = Settings {
             mixed_port: free_port(),
             tun,
@@ -477,7 +489,7 @@ mod tests {
             secret: secret.into(),
             ..Default::default()
         };
-        config::build("proxies: []\nrules: []\n", &s, &p).unwrap()
+        config::build(sub, &s, &p).unwrap()
     }
 
     fn start(socket: &Path, flavor: &str, config: &str, port: u16) -> Resp {
@@ -657,8 +669,8 @@ mod tests {
         };
         let _g = StopOnDrop(o.socket.clone());
         let port = free_port();
-        let cfg = mihomo_cfg(port, SECRET, false)
-            + "proxy-groups:\n  - {name: 组, type: select, proxies: [DIRECT, REJECT]}\n";
+        let sub = "proxy-groups:\n  - {name: 组, type: select, proxies: [DIRECT, REJECT]}\n";
+        let cfg = mihomo_sub(sub, port, SECRET, false);
         let started = start(&o.socket, "mihomo", &cfg, port);
         assert!(matches!(started, Resp::Started { .. }), "{started:?}");
         let run = o.dir.join("mihomo/run.yaml");
@@ -751,8 +763,8 @@ mod tests {
             panic!()
         };
         // 配置里写的控制接口不算：服务按在跑的内核强制覆盖
-        let other = mihomo_cfg(free_port(), "other", false)
-            + "proxy-groups:\n  - {name: G2, type: select, proxies: [DIRECT]}\n";
+        let sub = "proxy-groups:\n  - {name: G2, type: select, proxies: [DIRECT]}\n";
+        let other = mihomo_sub(sub, free_port(), "other", false);
         assert!(matches!(reload(&other), Resp::Ok));
         assert!(api(port).alive());
         assert!(api(port).proxies().unwrap()["proxies"].get("G2").is_some());

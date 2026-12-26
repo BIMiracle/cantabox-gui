@@ -414,9 +414,54 @@ pub fn registered() -> bool {
     std::path::Path::new(SERVICE_UNIT).exists() || std::path::Path::new(SERVICE_DIR).exists()
 }
 
+/// 进程什么时候起的（开机后的时钟滴答数）。没有这个进程、已经死了是 None
+pub fn process_started(pid: u32) -> Option<u64> {
+    stat_started(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// 第 2 项是括号里的程序名，里面可能有空格和括号，从最后一个 `)` 往后数：第 3 项是状态，第 22 项是起始时间
+fn stat_started(stat: &str) -> Option<u64> {
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    // Z、X：死了，只等父进程回收
+    let dead = matches!(fields.next()?, "Z" | "X");
+    let started = fields.nth(18)?.parse().ok()?;
+    (!dead).then_some(started)
+}
+
+/// 系统禁用了 IPv6：新建的网卡加不上 IPv6 地址（内核答 EACCES）。新网卡照抄 `default` 的，不看 `all`；
+/// 启动参数里整个关掉的没有这个文件
+pub fn no_ipv6() -> bool {
+    ipv6_off(std::fs::read_to_string("/proc/sys/net/ipv6/conf/default/disable_ipv6").ok())
+}
+
+fn ipv6_off(disable_ipv6: Option<String>) -> bool {
+    disable_ipv6.is_none_or(|v| v.trim() != "0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_started_cases() {
+        let rest = "1 77 77 0 -1 4194560 900 0 0 0 12 3 0 0 20 0 9 0 654321 1269760 300";
+        for (stat, want) in [
+            (format!("77 (mihomo) S {rest}"), Some(654321)),
+            (format!("77 (a) b (c) R {rest}\n"), Some(654321)),
+            (format!("77 (mihomo) Z {rest}"), None),
+            ("77 (mihomo) S 1 77".into(), None),
+            (String::new(), None),
+        ] {
+            assert_eq!(stat_started(&stat), want, "{stat}");
+        }
+    }
+
+    #[test]
+    fn ipv6_off_cases() {
+        for (value, off) in [(Some("0\n"), false), (Some("1\n"), true), (None, true)] {
+            assert_eq!(ipv6_off(value.map(String::from)), off, "{value:?}");
+        }
+    }
 
     /// 桌面项规范：Exec 里的参数先按引号规则转义，整个值再按字符串规则把反斜杠翻倍，`%` 写两个
     #[test]

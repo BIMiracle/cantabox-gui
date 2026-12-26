@@ -212,15 +212,17 @@ pub(super) fn relay_pid(t: &T) -> Option<u32> {
     t.eng.inner.lock().unwrap().relay.as_ref().map(|k| k.pid())
 }
 
-/// 内核里现在的规则，一条一个 `条件>去向`
+/// 内核里现在的规则，一条一个 `条件>去向`。我们自己接在最后的那条拒绝（`config::reject_leftover`）不算
 pub(super) fn rules_of(e: &Engine) -> Vec<String> {
     let g = e.inner.lock().unwrap();
     let v = g.kernel.as_ref().unwrap().api.rules().unwrap();
     let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
     let rules = v["rules"].as_array().unwrap().iter();
-    rules
+    let mut rules: Vec<String> = rules
         .map(|r| format!("{}>{}", text(&r["payload"]), text(&r["proxy"])))
-        .collect()
+        .collect();
+    assert_eq!(rules.pop().as_deref(), Some(">REJECT"));
+    rules
 }
 
 pub(super) fn mihomo_pid(e: &Engine) -> u32 {

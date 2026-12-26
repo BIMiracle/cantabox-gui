@@ -49,13 +49,13 @@ fn text(n: &Mapping, k: &str) -> Result<String, String> {
 }
 
 fn port(n: &Mapping) -> Result<u64, String> {
-    n.get("port")
-        .and_then(Value::as_u64)
+    number(n, "port")
         .ok_or_else(|| trf!("节点 {} 缺少 port", "Node {} is missing port", name_of(n)))
 }
 
-fn snell_version(n: &Mapping) -> Option<u64> {
-    match n.get("version")? {
+/// 写成字符串的数字也认，和 mihomo 一样
+fn number(n: &Mapping, k: &str) -> Option<u64> {
+    match n.get(k)? {
         Value::Number(x) => x.as_u64(),
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
@@ -108,7 +108,9 @@ fn convert(n: &Mapping) -> Result<Option<Hit>, String> {
             }))
         }
         // mihomo 报 `userkey is only supported on version 6`，所以 v4/v5 带 userkey 的交给 sing-box，出站统一写 4
-        Some("snell") if n.contains_key("userkey") && matches!(snell_version(n), Some(4 | 5)) => {
+        Some("snell")
+            if n.contains_key("userkey") && matches!(number(n, "version"), Some(4 | 5)) =>
+        {
             let mut o = json!({
                 "type": "snell",
                 "server": text(n, "server")?,
@@ -307,6 +309,25 @@ mod tests {
                 .is_none()
         );
         assert!(conv("{name: x, type: vmess, server: a, port: 1}").is_none());
+    }
+
+    /// 面板常把端口写成字符串，mihomo 自己的节点也认这种写法
+    #[test]
+    fn port_can_be_a_string() {
+        for kind in [
+            "type: naive, username: u, password: p",
+            "type: snell, psk: p, userkey: k, version: 4",
+        ] {
+            let node = |port: &str| format!("{{name: x, server: a, {kind}, port: {port}}}");
+            for port in ["443", "'443'", "' 443 '"] {
+                assert_eq!(conv(&node(port)).unwrap()["server_port"], 443, "{port}");
+            }
+            for bad in ["''", "x", "'44 3'", "[443]"] {
+                let mut r = root(&format!("proxies: [{}]", node(bad)));
+                let e = split(&mut r, &rp()).unwrap_err();
+                assert!(e.contains("port"), "{bad}: {e}");
+            }
+        }
     }
 
     #[test]

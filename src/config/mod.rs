@@ -7,8 +7,10 @@ pub(crate) mod script;
 
 use crate::kernel::Flavor;
 use crate::store::{RuleOff, Settings};
+use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -18,6 +20,8 @@ pub struct RunParams {
     pub secret: String,
     /// 本机的局域网地址，局域网开着时 mihomo 逐个监听（见 `set_listen`）
     pub lan: Vec<Ipv4Addr>,
+    /// 系统禁用了 IPv6（`platform::no_ipv6`）：TUN 网卡加不上 IPv6 地址
+    pub no_ipv6: bool,
 }
 
 /// 订阅不得带进来的字段：额外监听端口与入站、外部界面目录、Unix 控制套接字、本机代理认证等
@@ -117,7 +121,124 @@ pub(crate) fn expand_merge(v: &mut Value) -> Result<(), String> {
     }
 }
 
+/// 别名展开后有多大，超了就拒绝。几 KB 的 `a: &a [x,…]`、`b: [*a,…]` 能展开成几个 GB（实测 20 KB 占 1.4 GB），
+/// 所以不可信的 YAML 建成 `Value` 之前先数一遍。托盘读订阅与服务 `harden` 都调它。
+/// 上限跟着原文的长度走：没有别名的不管多大都到不了，有别名的最多多占几十 MB。
+/// 别的错误不在这里报，留给真正的解析
+pub(crate) fn check_size(text: &str) -> Result<(), String> {
+    const EXTRA: usize = 32 << 20;
+    let left = Cell::new(Some(text.len().saturating_mul(NODE + 1) + EXTRA));
+    let _ = Size(&left).deserialize(serde_yaml_ng::Deserializer::from_str(text));
+    if left.get().is_some() {
+        return Ok(());
+    }
+    Err(tr!(
+        "YAML 别名展开后太大，拒绝使用",
+        "Refusing the YAML: it is too large once its aliases are expanded"
+    )
+    .into())
+}
+
+/// 一个值大约占多少，字符串另算长度
+const NODE: usize = 64;
+
+/// `check_size` 用的：只数不存。里面是还能放多少，None 是已经超了
+#[derive(Clone, Copy)]
+struct Size<'a>(&'a Cell<Option<usize>>);
+
+impl Size<'_> {
+    fn take<E: de::Error>(self, len: usize) -> Result<(), E> {
+        let left = self.0.get().and_then(|n| n.checked_sub(NODE + len));
+        self.0.set(left);
+        left.map(|_| ()).ok_or_else(|| E::custom("too large"))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Size<'_> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Size<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("YAML")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        self.take(0)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        self.take(0)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        self.take(0)
+    }
+    // 后两种 `Value` 自己不收，这里也得认：在它们身上停下，后面的就没数到
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<(), E> {
+        self.take(0)
+    }
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<(), E> {
+        self.take(0)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        self.take(0)
+    }
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        self.take(0)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        self.take(0)
+    }
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<(), E> {
+        self.take(s.len())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
+        self.take(0)?;
+        while a.next_element_seed(self)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
+        self.take(0)?;
+        while a.next_entry_seed(self, self)?.is_some() {}
+        Ok(())
+    }
+    // 标签
+    fn visit_enum<A: EnumAccess<'de>>(self, a: A) -> Result<(), A::Error> {
+        let (_, v) = a.variant::<de::IgnoredAny>()?;
+        v.newtype_variant_seed(self)
+    }
+}
+
+/// 交给 mihomo 的配置写成 JSON（它也是 YAML）。`serde_yaml_ng` 按 YAML 1.2 决定加不加引号，内核（Go 的 YAML 解析）
+/// 还认 1.1 的数字和日期：`"1_000"` 写出去没了引号，密码就成了 1000，日期则整份被拒（实测 1.19.35）。
+/// JSON 里字符串一律带引号
+pub(crate) fn to_mihomo(v: &Value) -> Result<String, String> {
+    // 键是空值、列表的 JSON 写不出来，照旧写 YAML
+    let Ok(json) = serde_json::to_string_pretty(v) else {
+        return serde_yaml_ng::to_string(v).map_err(|e| e.to_string());
+    };
+    // 这些字符 JSON 允许原样写，YAML 里不是换行就是不合法。它们只会出现在字符串里
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '\u{7f}'..='\u{9f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{feff}'
+            | '\u{fffe}'
+            | '\u{ffff}' => {
+                out += &format!("\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
 fn parse(sub_yaml: &str) -> Result<Value, String> {
+    check_size(sub_yaml)?;
     let mut v: Value = serde_yaml_ng::from_str(sub_yaml).map_err(|e| {
         trf!(
             "订阅不是合法 YAML：{e}",
@@ -269,7 +390,7 @@ pub fn without(yaml: String, off: &[RuleOff]) -> Result<String, String> {
 pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
     let mut v = parse(sub_yaml)?;
     apply_settings(v.as_mapping_mut().expect("parse 已确认是映射"), s, r)?;
-    serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())
+    to_mihomo(&v)
 }
 
 #[derive(Debug)]
@@ -301,7 +422,7 @@ pub fn build_cantabox(
         }
     }
     Ok(Built {
-        mihomo: serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())?,
+        mihomo: to_mihomo(&v)?,
         relay,
     })
 }
@@ -340,8 +461,32 @@ const SINGBOX_KEPT: &[&str] = &[
     "route",
 ];
 
-/// sing-box 订阅的共用清洗（设计 §4、§8）：整份拒绝大小写写法、顶层按白名单取、拒绝能执行程序的 `tor`
-/// 出站与 wireguard 以外的端点、去掉 `ntp.write_to_system`。托盘生成配置与服务 `harden` 都调它，
+/// 放行的出站类型：sing-box 1.14.11 登记的全部出站，去掉 `tor`（能执行本机程序）和 `bridge`（不用选中，内核一启动
+/// 就改路由表：Linux 上能清空主路由表，macOS 上会打开 IP 转发、加载 pf 规则）
+// ponytail: 应用内更新内核后，新内核才有的出站类型也会被拒；看过它的代码再加进来
+const SINGBOX_OUTBOUNDS: &[&str] = &[
+    "direct",
+    "block",
+    "selector",
+    "urltest",
+    "socks",
+    "http",
+    "shadowsocks",
+    "snell",
+    "vmess",
+    "vless",
+    "trojan",
+    "naive",
+    "ssh",
+    "shadowtls",
+    "anytls",
+    "hysteria",
+    "hysteria2",
+    "tuic",
+];
+
+/// sing-box 订阅的共用清洗（设计 §4、§8）：整份拒绝大小写写法、顶层按白名单取、出站类型按 `SINGBOX_OUTBOUNDS`、
+/// 拒绝 wireguard 以外的端点、去掉 `ntp.write_to_system`。托盘生成配置与服务 `harden` 都调它，
 /// 两边口径一致。入站、`log`、`experimental` 不在这里处理，由调用方按各自的权限重写。
 pub(crate) fn sanitize_singbox(v: &J) -> Result<Map<String, J>, String> {
     check_keys(v)?;
@@ -355,14 +500,15 @@ pub(crate) fn sanitize_singbox(v: &J) -> Result<Map<String, J>, String> {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    // tor 出站能指定要运行的程序和参数
-    let tor = |o: &J| o["type"].as_str() == Some("tor");
-    if out
-        .get("outbounds")
-        .and_then(J::as_array)
-        .is_some_and(|a| a.iter().any(tor))
-    {
-        return Err(tr!("订阅含 tor 出站（能执行本机程序），不支持", "The subscription has a tor outbound (it can run local programs), which is not supported").into());
+    let outbounds = out.get("outbounds").and_then(J::as_array);
+    for o in outbounds.into_iter().flatten() {
+        let t = o["type"].as_str().unwrap_or("?");
+        if !SINGBOX_OUTBOUNDS.contains(&t) {
+            return Err(trf!(
+                "订阅含 {t} 出站，不支持",
+                "The subscription has a {t} outbound, which is not supported"
+            ));
+        }
     }
     // ponytail: 端点只放行 wireguard；tailscale 能开 SSH、openconnect 能跑外部脚本。要支持别的就逐个审字段
     for (i, e) in out
@@ -431,8 +577,10 @@ pub(crate) fn reject_endpoint_inbound(out: &mut Map<String, J>) {
 /// sing-box `tun` 入站的白名单（设计 §4.4、§5）：订阅是不可信内容，`auto_redirect` 会装 nftables 规则、
 /// `platform`、`set_system_proxy`、`interface_name` 等会改系统设置或网卡名，一律丢掉。
 /// 托盘生成配置与服务 `harden` 都调它。`tag` 由调用方定（要沿用订阅里的，让按 `inbound` 匹配的规则继续生效）。
-/// `address` 缺省 `172.19.0.1/30`、`stack` 缺省 `system`：与 mihomo 一侧的取值一致（phase1 报告）。
-pub(crate) fn clean_tun_inbound(i: &J) -> J {
+/// `stack` 缺省 `system`：与 mihomo 一侧的取值一致（phase1 报告）。
+/// `address` 里 IPv4、IPv6 缺哪个补哪个：sing-box 只给网卡上有地址的那种加路由，缺了就全部直连。
+/// `no_ipv6` 见 `RunParams`，那时订阅写的 IPv6 地址也去掉，不然内核起不来
+pub(crate) fn clean_tun_inbound(i: &J, no_ipv6: bool) -> J {
     const KEPT: &[&str] = &[
         "address",
         "mtu",
@@ -447,8 +595,23 @@ pub(crate) fn clean_tun_inbound(i: &J) -> J {
             out.insert((*k).into(), v.clone());
         }
     }
-    out.entry("address")
-        .or_insert_with(|| json!(["172.19.0.1/30"]));
+    // 单个的可以不写成列表
+    let mut address = match out.remove("address") {
+        Some(J::Array(a)) => a,
+        None | Some(J::Null) => vec![],
+        Some(one) => vec![one],
+    };
+    let is_v6 = |a: &J| a.as_str().is_some_and(|a| a.contains(':'));
+    if no_ipv6 {
+        address.retain(|a| !is_v6(a));
+    }
+    if address.iter().all(is_v6) {
+        address.push("172.19.0.1/30".into());
+    }
+    if !no_ipv6 && !address.iter().any(is_v6) {
+        address.push("fdfe:dcba:9876::1/126".into());
+    }
+    out.insert("address".into(), J::Array(address));
     out.entry("stack").or_insert_with(|| "system".into());
     out.insert("type".into(), "tun".into());
     out.insert("auto_route".into(), true.into());
@@ -513,7 +676,7 @@ pub fn build_singbox(
     if let Some(tag) = tun_tag {
         // 订阅的 tun 入站只沿用白名单字段
         let sub_tun = inbounds.and_then(|a| a.iter().find(|i| i["type"] == "tun"));
-        let mut tun = clean_tun_inbound(sub_tun.unwrap_or(&J::Null));
+        let mut tun = clean_tun_inbound(sub_tun.unwrap_or(&J::Null), r.no_ipv6);
         tun["tag"] = tag.into();
         list.push(tun);
         let rules = route_rules(&mut out);
@@ -753,6 +916,24 @@ pub(crate) fn is_fake_ip(config: &str, ip: IpAddr) -> bool {
     })
 }
 
+/// 兜底的 `MATCH` 之后再加一条拒绝。选中的节点不收 UDP（没写 `udp: true`，或是 http、ssh 这类）时，
+/// mihomo 跳过这条规则接着往下找，规则走完就直连（实测 1.19.35）：QUIC、WebRTC 会带着真实 IP 出去。
+/// 别的流量在前一条就命中了，走不到这里
+// ponytail: 只管走完规则的。兜底是 `MATCH,DIRECT` 的订阅里，指给节点的 UDP 节点不收就落到它上面，
+// 照样直连；要管得给每条指向节点的规则各配一条拒绝
+fn reject_leftover(m: &mut Mapping) {
+    const REJECT: &str = "MATCH,REJECT";
+    let Some(rules) = m.get_mut("rules").and_then(Value::as_sequence_mut) else {
+        return;
+    };
+    let added = rules.last().and_then(Value::as_str);
+    if has_fallback(rules.iter().filter_map(Value::as_str))
+        && !added.is_some_and(|r| same_rule(r, REJECT))
+    {
+        rules.push(REJECT.into());
+    }
+}
+
 /// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
 fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), String> {
     for k in STRIPPED {
@@ -760,6 +941,7 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
     }
     drop_provider_paths(m);
     block_easytier(m)?;
+    reject_leftover(m);
     let mut set = |k: &str, val: Value| {
         m.insert(k.into(), val);
     };
@@ -797,6 +979,14 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
                 .unwrap_or(&Mapping::new()),
         );
         m.insert("tun".into(), t.into());
+        // 订阅关了 `ipv6`，内核连 TUN 的 IPv6 都不接管，直接连 IPv6 地址的程序就走真实地址出去了。
+        // 开着它，再替订阅关掉域名的 IPv6 结果，和原来一样。系统禁用了 IPv6 时内核自己会跳过（看过 1.19.35 源码）
+        let v6 = m.insert("ipv6".into(), true.into());
+        if v6.is_some_and(|v| v != Value::Bool(true))
+            && let Some(d) = m.get_mut("dns").and_then(Value::as_mapping_mut)
+        {
+            d.insert("ipv6".into(), false.into());
+        }
         // fake-ip DNS 取值同 spikes/relay 里已验证的；订阅自己启用了 dns 就尊重它
         if m.get("dns").and_then(|d| d.get("enable")) != Some(&Value::Bool(true)) {
             m.insert(
@@ -878,6 +1068,7 @@ mod tests {
             lan: ["192.168.1.5", "10.0.0.2", "192.168.1.5"]
                 .map(|ip| ip.parse().unwrap())
                 .into(),
+            no_ipv6: false,
         }
     }
 
@@ -1021,6 +1212,51 @@ mod tests {
         assert!(e.contains("<<"), "{e}");
     }
 
+    /// 带引号的数字、日期要一直是字符串：引号丢了，内核（Go 的 YAML 解析）会把密码 `1_000` 读成 1000，
+    /// 日期则整份拒绝（实测 1.19.35）
+    #[test]
+    fn quoted_strings_stay_strings() {
+        for (word, quoted) in [
+            ("1_000", r#""1_000""#),
+            ("0X1F", r#""0X1F""#),
+            ("2024-01-02", r#""2024-01-02""#),
+            ("0o17", r#""0o17""#),
+            ("~", r#""~""#),
+            ("a\"\\\n", r#""a\"\\\n""#),
+            // 这几个字符在 YAML 里不是换行就是不合法，不能原样写出去
+            (
+                "\u{7f}\u{85}\u{2028}\u{feff}",
+                r#""\u007f\u0085\u2028\ufeff""#,
+            ),
+            ("节点🇭🇰", r#""节点🇭🇰""#),
+        ] {
+            let sub = format!(
+                "proxies:\n  - {{name: a, type: ss, server: h, port: 1, cipher: aes-128-gcm, password: {quoted}}}\nrules: ['MATCH,a']\n"
+            );
+            let cantabox = build_cantabox(&sub, &tun_on(), &params(), &rp())
+                .unwrap()
+                .mihomo;
+            for text in [
+                build(&sub, &Settings::default(), &params()).unwrap(),
+                cantabox,
+            ] {
+                assert!(text.contains(quoted), "{word}: {text}");
+                assert_eq!(parse(&text).unwrap()["proxies"][0]["password"], word);
+            }
+        }
+        // 键的先后、数字和布尔值不变；JSON 写不出来的键照旧能用
+        let odd = "b: 1\na: [1.5, true, null, 18446744073709551615, {1: x}]\nproxies: []\n";
+        let text = build(odd, &tun_on(), &params()).unwrap();
+        let v = parse(&text).unwrap();
+        assert_eq!(
+            v["a"],
+            parse("a: [1.5, true, null, 18446744073709551615, {'1': x}]").unwrap()["a"]
+        );
+        build(&format!("{odd}~: x\n"), &tun_on(), &params()).unwrap();
+        let keys: Vec<_> = v.as_mapping().unwrap().keys().take(3).collect();
+        assert_eq!(keys, ["b", "a", "proxies"]);
+    }
+
     /// 订阅里最常见的合并键用法（代理组模板）要照常展开
     #[test]
     fn merge_key_templates_still_expand() {
@@ -1142,7 +1378,7 @@ mod tests {
                     json!({"type": "socks", "tag": "socks-in", "listen": listen, "listen_port": 7892}),
                 ];
                 if tun {
-                    let mut t = clean_tun_inbound(&J::Null);
+                    let mut t = clean_tun_inbound(&J::Null, false);
                     t["tag"] = "tun-in".into();
                     want.push(t);
                 }
@@ -1244,6 +1480,37 @@ mod tests {
         }
     }
 
+    /// 选中的节点不收 UDP 时，内核跳过这条规则接着往下找，规则走完就直连（实测 1.19.35），真实 IP 就漏了。
+    /// 兜底的 `MATCH` 之后还要有一条拒绝的接住它们；没有兜底的本来就让没匹配上的直连，不添
+    #[test]
+    fn udp_never_falls_past_the_last_rule() {
+        for (rules, want) in [
+            ("['MATCH,PROXY']", &["MATCH,PROXY", "MATCH,REJECT"][..]),
+            ("['match , PROXY']", &["match , PROXY", "MATCH,REJECT"]),
+            // 自己写了的不重复添
+            (
+                "['MATCH,PROXY', 'MATCH, REJECT']",
+                &["MATCH,PROXY", "MATCH, REJECT"],
+            ),
+            ("['DOMAIN,a.example,PROXY']", &["DOMAIN,a.example,PROXY"]),
+            ("[]", &[]),
+        ] {
+            let sub = format!("cantabox: 1\nproxies: []\nrules: {rules}\n");
+            let relay = build_cantabox(&sub, &Settings::default(), &params(), &rp());
+            for text in [
+                build(&sub, &Settings::default(), &params()).unwrap(),
+                relay.unwrap().mihomo,
+            ] {
+                let v = parse(&text).unwrap();
+                let got: Vec<_> = v["rules"].as_sequence().unwrap().iter().collect();
+                assert_eq!(got, want.iter().collect::<Vec<_>>(), "{rules}");
+            }
+        }
+        for sub in ["proxies: []", "rules: null", "rules: 5"] {
+            build(sub, &Settings::default(), &params()).unwrap();
+        }
+    }
+
     #[test]
     fn keeps_proxies_and_rules() {
         let input = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a]}\nrules:\n  - MATCH,PROXY\n";
@@ -1251,9 +1518,10 @@ mod tests {
         let b: Value =
             serde_yaml_ng::from_str(&build(input, &Settings::default(), &params()).unwrap())
                 .unwrap();
-        for k in ["proxies", "proxy-groups", "rules"] {
+        for k in ["proxies", "proxy-groups"] {
             assert_eq!(a[k], b[k]);
         }
+        assert_eq!(a["rules"][0], b["rules"][0]);
     }
 
     fn rp() -> relay::RelayParams {
@@ -1533,6 +1801,26 @@ mod tests {
         );
     }
 
+    /// 出站按类型白名单放行。`bridge` 不用选中，内核一启动就动路由表：Linux 上能把 root 的主路由表清空，
+    /// macOS 上会打开 IP 转发、加载 pf 规则
+    #[test]
+    fn singbox_outbound_types_are_whitelisted() {
+        let one = |kind: &str| {
+            let body = format!(r#"{{"outbounds": [{{"type": {kind}, "tag": "x"}}]}}"#);
+            build_singbox(&body, &tun_on(), &params(), "c")
+        };
+        for kind in ["bridge", "tor", "以后新加的"] {
+            let e = one(&format!("\"{kind}\"")).unwrap_err();
+            assert!(e.contains(kind), "{kind}: {e}");
+        }
+        for odd in ["5", "null", "[\"bridge\"]"] {
+            assert!(one(odd).is_err(), "{odd}");
+        }
+        for kind in SINGBOX_OUTBOUNDS {
+            one(&format!("\"{kind}\"")).unwrap();
+        }
+    }
+
     /// sing-box 解析键名不区分大小写（实测 1.14.10）：大写写法能绕过按字段名的过滤，一律拒绝
     #[test]
     fn singbox_rejects_case_tricks() {
@@ -1650,13 +1938,17 @@ mod tests {
             rules(&tun_on(), input),
             [
                 format!("PROCESS-NAME,{},DIRECT", Flavor::SingBox.exe()),
-                "MATCH,PROXY".into()
+                "MATCH,PROXY".into(),
+                "MATCH,REJECT".into(),
             ]
         );
-        assert_eq!(rules(&Settings::default(), input), ["MATCH,PROXY"]);
+        assert_eq!(
+            rules(&Settings::default(), input),
+            ["MATCH,PROXY", "MATCH,REJECT"]
+        );
         // 没有中转节点就不加
         let plain = "cantabox: 1\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
-        assert_eq!(rules(&tun_on(), plain), ["MATCH,DIRECT"]);
+        assert_eq!(rules(&tun_on(), plain), ["MATCH,DIRECT", "MATCH,REJECT"]);
     }
 
     #[test]
@@ -1691,7 +1983,7 @@ mod tests {
             json!([
                 {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 9527},
                 {"type": "tun", "tag": "tun-in", "auto_route": true,
-                 "address": ["172.19.0.1/30"], "stack": "system"}
+                 "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"], "stack": "system"}
             ])
         );
         assert_eq!(out["route"]["auto_detect_interface"], true);
@@ -1771,6 +2063,64 @@ mod tests {
         assert_eq!(out["route"]["final"], "d");
     }
 
+    /// TUN 网卡没有 IPv6 地址，sing-box 就不加 IPv6 路由，双栈网站全走真实地址
+    #[test]
+    fn singbox_tun_takes_ipv6_too() {
+        const V4: &str = "172.19.0.1/30";
+        const V6: &str = "fdfe:dcba:9876::1/126";
+        for (address, want) in [
+            ("", vec![V4, V6]),
+            (r#", "address": ["10.0.0.1/30"]"#, vec!["10.0.0.1/30", V6]),
+            // sing-box 也收单个字符串
+            (r#", "address": "10.0.0.1/30""#, vec!["10.0.0.1/30", V6]),
+            (r#", "address": ["fd00::1/64"]"#, vec!["fd00::1/64", V4]),
+            (
+                r#", "address": ["fd00::1/64", "10.0.0.1/30"]"#,
+                vec!["fd00::1/64", "10.0.0.1/30"],
+            ),
+            (r#", "address": null"#, vec![V4, V6]),
+        ] {
+            let body = format!(
+                r#"{{"inbounds": [{{"type": "tun", "tag": "t"{address}}}], "outbounds": []}}"#
+            );
+            let out = sb_tun(&body);
+            assert_eq!(out["inbounds"][1]["address"], json!(want), "{address}");
+            // 系统禁用了 IPv6：网卡加不上这种地址，写了内核就起不来
+            let p = RunParams {
+                no_ipv6: true,
+                ..params()
+            };
+            let out = build_singbox(&body, &tun_on(), &p, "c").unwrap();
+            let out: J = serde_json::from_str(&out).unwrap();
+            let v4: Vec<_> = want.into_iter().filter(|a| !a.contains(':')).collect();
+            assert_eq!(out["inbounds"][1]["address"], json!(v4), "{address}");
+        }
+    }
+
+    /// 订阅写了 `ipv6: false` 时内核连 TUN 的 IPv6 都不接管，直接连 IPv6 地址的程序就漏了。
+    /// 订阅不想要的只是 IPv6 的解析结果，这个照旧
+    #[test]
+    fn tun_takes_ipv6_even_if_the_subscription_turns_it_off() {
+        for off in ["false", "no", "'false'"] {
+            let sub = format!(
+                "ipv6: {off}\ndns: {{enable: true, ipv6: true, nameserver: [1.1.1.1]}}\nproxies: []"
+            );
+            let out = built(&sub, &tun_on());
+            assert_eq!(out["ipv6"], true, "{off}");
+            assert_eq!(out["dns"]["ipv6"], false, "{off}");
+        }
+        for sub in ["proxies: []", "ipv6: true\nproxies: []"] {
+            let sub = format!("{sub}\ndns: {{enable: true, ipv6: true}}");
+            let out = built(&sub, &tun_on());
+            assert_eq!(
+                (&out["ipv6"], &out["dns"]["ipv6"]),
+                (&true.into(), &true.into())
+            );
+        }
+        let out = built("ipv6: false\nproxies: []", &Settings::default());
+        assert_eq!(out["ipv6"], false, "没开 TUN 就不碰");
+    }
+
     #[test]
     fn singbox_tun_off_has_no_tun_inbound() {
         let out = sb(
@@ -1792,12 +2142,12 @@ mod tests {
             "route_address": ["1.0.0.0/8"], "route_exclude_address": ["2.0.0.0/8"],
             "strict_route": true
         });
-        let c = clean_tun_inbound(&dirty);
+        let c = clean_tun_inbound(&dirty, false);
         assert_eq!(
             c,
             json!({
                 "type": "tun", "auto_route": true,
-                "address": ["10.0.0.1/30"], "mtu": 1400, "stack": "gvisor",
+                "address": ["10.0.0.1/30", "fdfe:dcba:9876::1/126"], "mtu": 1400, "stack": "gvisor",
                 "route_address": ["1.0.0.0/8"], "route_exclude_address": ["2.0.0.0/8"],
                 "strict_route": true
             }),
@@ -1806,14 +2156,15 @@ mod tests {
         // 缺省值；非对象输入也不 panic
         for empty in [json!({}), J::Null, json!("x")] {
             assert_eq!(
-                clean_tun_inbound(&empty),
-                json!({"type": "tun", "auto_route": true, "address": ["172.19.0.1/30"], "stack": "system"})
+                clean_tun_inbound(&empty, false),
+                json!({"type": "tun", "auto_route": true,
+                    "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"], "stack": "system"})
             );
         }
         // 服务端 harden 会对已清洗过的配置再调一次
         for x in [dirty, json!({}), json!({"stack": "mixed"})] {
-            let once = clean_tun_inbound(&x);
-            assert_eq!(clean_tun_inbound(&once), once);
+            let once = clean_tun_inbound(&x, false);
+            assert_eq!(clean_tun_inbound(&once, false), once);
         }
     }
 

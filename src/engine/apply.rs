@@ -25,6 +25,22 @@ fn relay_params_of(path: &Path) -> Option<RelayParams> {
     })
 }
 
+/// 新配置已经在跑了，才来把它存成“可用配置”（mihomo 与中转是一对，要存就都存）。存不成（文件被别的程序
+/// 占着、磁盘满）不算没换上：报错的话设置和订阅会退回旧的，跑着的却是新的。
+/// 旧的也不能留：和在跑的对不上，之后比端口、换回上一份都会认错。
+/// ponytail: 之后到下次应用成功之前没有上一份可换，内核挂了只能按现在的订阅重来
+fn keep_good(files: &[(&Path, &Path)]) {
+    let kept = files
+        .iter()
+        .try_for_each(|(cand, good)| std::fs::rename(cand, good));
+    if let Err(e) = kept {
+        eprintln!("cantabox-gui: 保存可用配置失败: {e}");
+        for (_, good) in files {
+            let _ = std::fs::remove_file(good);
+        }
+    }
+}
+
 fn same_json(new: &str, path: &Path) -> bool {
     let (Ok(a), Some(b)) = (
         serde_json::from_str::<serde_json::Value>(new),
@@ -68,7 +84,8 @@ impl Engine {
                 }
                 if !Self::running(g) {
                     g.retry_apply_at = Some(Instant::now() + Duration::from_secs(60));
-                    if self.store.load_settings().system_proxy || g.sysproxy_port.is_some() {
+                    let proxied = self.sysproxy_port().is_some();
+                    if proxied || self.store.load_settings().system_proxy {
                         let _ = self.set_proxy(g, false);
                     }
                 } else if g.relay.as_mut().is_some_and(|r| r.exited()) {
@@ -157,11 +174,13 @@ impl Engine {
             }
         };
         // 中转还活着：先按它现有的端口与密码生成，内容没变就继续用它（换掉会断长连接，如每天一次的自动更新）
-        let live = if running && g.relay.as_mut().is_some_and(|r| !r.exited()) {
-            relay_params_of(&sgood)
-        } else {
-            None
-        };
+        // 存着的那份可能是更早的（见 `keep_good`），密钥对得上才是它
+        let live = g
+            .relay
+            .as_mut()
+            .filter(|_| running)
+            .and_then(|r| (!r.exited()).then(|| r.api.secret.clone()))
+            .and_then(|secret| relay_params_of(&sgood).filter(|p| p.secret == secret));
         let mut rp = live.clone().unwrap_or_else(RelayParams::fresh);
         let (mut yaml, mut relay) = build(&rp)?;
         let mut reuse = false;
@@ -255,25 +274,15 @@ impl Engine {
             stop(old);
         }
         g.relay_spare = None;
-        std::fs::rename(&cand, &good).map_err(|e| {
-            trf!(
-                "保存可用配置失败：{e}",
-                "Cannot save the working config: {e}"
-            )
-        })?;
-        // 可用配置是一对：good.yaml 与 good.json，回退时要一起恢复
         let _ = std::fs::remove_file(sdir.join(SB_GOOD));
-        if !reuse {
-            if relay.is_some() {
-                std::fs::rename(&scand, &sgood).map_err(|e| {
-                    trf!(
-                        "保存可用配置失败：{e}",
-                        "Cannot save the working config: {e}"
-                    )
-                })?;
-            } else {
+        let (main, sing) = ((&*cand, &*good), (&*scand, &*sgood));
+        match (reuse, relay.is_some()) {
+            (false, true) => keep_good(&[main, sing]),
+            (false, false) => {
                 let _ = std::fs::remove_file(&sgood);
+                keep_good(&[main]);
             }
+            (true, _) => keep_good(&[main]),
         }
         self.after_start(g, &s);
         Ok(())
@@ -296,7 +305,7 @@ impl Engine {
         })?;
         let dir = self.store.singbox_dir();
         let running = Self::running(g) && Self::main_is(g, Flavor::SingBox) && Self::placed(g, s);
-        let params = match (&g.params, running) {
+        let mut params = match (&g.params, running) {
             (Some(p), true) => p.clone(),
             _ => RunParams {
                 controller_port: kernel::free_port(),
@@ -304,6 +313,7 @@ impl Engine {
                 ..Default::default()
             },
         };
+        params.no_ipv6 = crate::platform::no_ipv6();
         let json = config::build_singbox(body, s, &params, id)?;
         let (cand, good, log) = (
             dir.join("main-candidate.json"),
@@ -323,16 +333,13 @@ impl Engine {
             )
         })?;
         kernel::check(Flavor::SingBox, &bin, &dir, &cand)?;
+        // ponytail: 从这里到新的起来之前 TUN 不在，流量直接连出去（上面 mihomo 停旧起新时也是）。没有断网保护是取舍，
+        // 设置页和 README 里写明了；要根治得由服务在切换期间加阻断路由
         Self::stop_kernels(g);
         let _ = std::fs::write(&log, "");
         g.kernel = Some(self.start_kernel(g, Flavor::SingBox, &bin, &dir, &cand, &params, &log)?);
         g.params = Some(params);
-        std::fs::rename(&cand, &good).map_err(|e| {
-            trf!(
-                "保存可用配置失败：{e}",
-                "Cannot save the working config: {e}"
-            )
-        })?;
+        keep_good(&[(&cand, &good)]);
         let _ = std::fs::remove_file(self.store.mihomo_dir().join("good.yaml"));
         let _ = std::fs::remove_file(dir.join("good.json"));
         self.after_start(g, s);
@@ -363,8 +370,8 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::testing::{
-        GOOD, NAIVE, SB, SUPERSET, engine_with_sb, main_of, mihomo_pid, now_of, port_open,
-        relay_creds, relay_pid, sb_unstartable, serve, socks_auth, t, t2,
+        GOOD, GOOD_BA, NAIVE, SB, SUPERSET, engine_with_sb, main_of, main_pid, mihomo_pid, now_of,
+        port_open, relay_creds, relay_pid, sb_unstartable, serve, socks_auth, t, t2,
     };
     use crate::kernel::pid_alive;
 
@@ -376,6 +383,35 @@ mod tests {
         s.write_all(&[5, 1, 0]).unwrap();
         let mut b = [0u8; 2];
         s.read_exact(&mut b).is_ok() && b == [5, 0xff]
+    }
+
+    /// 新配置已经在跑，只是没存成“可用配置”（文件被别的程序占着、磁盘满）：不能说成没换上，
+    /// 不然订阅退回旧内容，跑着的却是新的
+    #[test]
+    fn unsaved_good_config_is_not_a_failure() {
+        let sb2 = SB.replacen("{", r#"{"ntp":{"enabled":false},"#, 1);
+        for (kind, old, new, good) in [
+            ("mihomo", GOOD, GOOD_BA, "mihomo/good.yaml"),
+            ("singbox", SB, &sb2, "singbox/main-good.json"),
+        ] {
+            let Some(t) = t2() else { return };
+            let (url, body) = serve(old);
+            let id = t.eng.add_sub("a", &url, kind, None).unwrap().id();
+            // 用占住位置的目录代替改不了名
+            let good = t.store.dir().join(good);
+            std::fs::remove_file(&good).unwrap();
+            std::fs::create_dir_all(good.join("x")).unwrap();
+            let before = main_pid(&t.eng);
+            *body.lock().unwrap() = new.to_string();
+            t.eng.update_sub(&id).unwrap();
+            assert_eq!(t.store.read_body(&id).unwrap(), new);
+            let st = t.eng.status();
+            assert!(st.running && st.error.is_none(), "{:?}", st.error);
+            match kind {
+                "mihomo" => assert_eq!(now_of(&t, "PROXY"), "b"),
+                _ => assert_ne!(main_pid(&t.eng), before),
+            }
+        }
     }
 
     #[test]

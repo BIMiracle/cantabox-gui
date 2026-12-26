@@ -26,9 +26,18 @@ use macos as imp;
 #[cfg(windows)]
 use windows as imp;
 
-pub use imp::SERVICE_SOCKET;
+pub use imp::{SERVICE_SOCKET, no_ipv6, process_started};
 #[cfg(windows)]
-pub use imp::{bind_to_service, current_owner, run_service};
+pub use imp::{bind_to_service, check_pipe_owner, current_owner, run_service};
+
+/// Unix 上套接字在只有本人（服务的是 root）写得了的目录里，别人建不出同名的
+#[cfg(unix)]
+pub fn check_pipe_owner(
+    _: &interprocess::local_socket::Stream,
+    _mine: bool,
+) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// 配置查看页用的等宽字体（各系统自带的）
 pub const MONO_FONT: &str = if cfg!(target_os = "macos") {
@@ -902,6 +911,34 @@ pub(crate) mod tests {
         }
         // 真的读一遍本机：不出错，也不混进回环地址
         assert!(lan_addrs().iter().all(|ip| !ip.is_loopback()));
+    }
+
+    /// 同一个 pid 靠起始时间区分是不是原来那个进程；死了的（没回收的也算）读不到
+    #[test]
+    fn process_started_tells_processes_apart() {
+        let me = process_started(std::process::id());
+        assert!(me.is_some());
+        assert_eq!(process_started(std::process::id()), me);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (cmd, args): (_, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "30", "127.0.0.1"])
+        } else {
+            ("sleep", &["30"])
+        };
+        let mut child = std::process::Command::new(cmd)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let other = process_started(child.id());
+        assert!(other.is_some() && other != me, "{other:?} {me:?}");
+        child.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while process_started(child.id()).is_some() {
+            assert!(std::time::Instant::now() < deadline, "死了还读得到");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.wait().unwrap();
     }
 
     /// AppImage 里的当前程序在临时挂载点上，启动项要指向那个文件本身。

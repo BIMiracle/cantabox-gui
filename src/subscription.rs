@@ -459,6 +459,7 @@ fn check_common(body: &str) -> Result<serde_yaml_ng::Value, String> {
         )
         .into());
     }
+    crate::config::check_size(t)?;
     let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(t).map_err(|_| {
         tr!(
             "不是 Clash 配置（YAML 解析失败）",
@@ -694,6 +695,35 @@ mod tests {
                 .unwrap_err()
                 .contains("CantaBox")
         );
+    }
+
+    /// 几 KB 的别名能展开成几个 GB。托盘每次重启都会再拉一次，只有不展开才拦得住
+    #[test]
+    fn alias_bombs_are_refused() {
+        let refs = |n| "*a,".repeat(n);
+        let many = format!("a: &a [{}]\nb: [{}]", "x,".repeat(1000), refs(1000));
+        // 个数不多、每个都很长
+        let long = format!("a: &a {}\nb: [{}]", "x".repeat(100_000), refs(1000));
+        // 藏在键、标签里也算
+        let key = format!(
+            "a: &a [{}]\nb: {{? [{}] : 1}}",
+            "x,".repeat(1000),
+            refs(1000)
+        );
+        let tag = format!("a: &a [{}]\nb: !t [{}]", "x,".repeat(1000), refs(1000));
+        // 前面放一个大到读不进来的整数，不能让人数到它就停
+        let int = format!("z: {}\n{many}", "9".repeat(30));
+        for bomb in [many, long, key, tag, int] {
+            let e = check_clash(&format!("proxies: []\n{bomb}\n")).unwrap_err();
+            assert!(e.contains("别名"), "{e}");
+        }
+        // 几十个策略组共用一份上千个节点名的单子是常见写法；没有别名的，多大都行
+        let names = "香港 IEPL 专线 01,".repeat(2000);
+        let groups = "  - {name: g, type: select, proxies: *a}\n".repeat(60);
+        let shared = format!("proxies: []\na: &a [{names}]\nproxy-groups:\n{groups}");
+        check_clash(&shared).unwrap();
+        let big = format!("proxies: []\nrules: [{}]", "a,".repeat(1_000_000));
+        check_clash(&big).unwrap();
     }
 
     #[test]

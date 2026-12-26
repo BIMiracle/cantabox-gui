@@ -434,6 +434,7 @@ pub fn fake(dir: &Path, reply: impl Fn(Req) -> Resp + Send + Sync + 'static) {
 /// 窗口进程用。ponytail: 没有读超时，托盘卡死时调用方的线程会一直挂着；窗口里这类调用都在后台线程。
 pub fn call(dir: &Path, token: &str, req: &Req) -> Result<Resp, String> {
     let conn = Stream::connect(name(dir).map_err(|e| e.to_string())?)
+        .and_then(|c| crate::platform::check_pipe_owner(&c, true).map(|()| c))
         .map_err(|e| trf!("托盘未运行（{e}）", "The tray app is not running ({e})"))?;
     let mut msg = serde_json::to_vec(&serde_json::json!({ "token": token, "req": req }))
         .map_err(|e| e.to_string())?;

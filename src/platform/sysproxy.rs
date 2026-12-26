@@ -1,6 +1,10 @@
 //! 三平台开关系统代理（设计 §9）。HTTP、HTTPS、SOCKS 都指向 mixed-port。
 //! 开关只在 macOS 上验证过；Windows 与 Linux 分支没在真机上跑过。
 //! `bypass` 是用户加的绕过名单（`store::check_bypass` 校验过），接在缺省的后面。
+use crate::store::write_private;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::Path;
 #[cfg(unix)]
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -89,6 +93,83 @@ pub fn bypass_list() -> Vec<String> {
     v
 }
 
+/// 自动代理配置（PAC）。它排在手动设的代理前面，留着的话我们设了也没用：流量照它的走，多半是直连。
+/// 所以打开时把它关掉，关闭时放回去。原来的样子记在数据目录的文件里，托盘被杀了，下次启动收拾系统代理时照样还原。
+/// 一处是 macOS 的一个网络服务；别的平台整个用户只有一处，名字是空的
+// ponytail: 不管“自动发现”（WPAD）：它也排在前面，但开着而网络里没有 PAC 时不起作用，Windows 上又缺省就开着、
+// 只存在一段二进制里。真有人的网络里有，再照样收起来
+struct Pac<'a> {
+    saved: &'a Path,
+    /// 现在的样子：读不出来是 None，没开是 `Some(None)`
+    get: &'a dyn Fn(&str) -> Option<Option<String>>,
+    set: SetPac<'a>,
+}
+
+type SetPac<'a> = &'a dyn Fn(&str, Option<&str>) -> Result<(), String>;
+
+impl Pac<'_> {
+    fn load(&self) -> BTreeMap<String, String> {
+        let text = std::fs::read(self.saved).unwrap_or_default();
+        serde_json::from_slice(&text).unwrap_or_default()
+    }
+
+    fn save(&self, all: &BTreeMap<String, String>) -> Result<(), String> {
+        if all.is_empty() {
+            return std::fs::remove_file(self.saved).map_err(|e| e.to_string());
+        }
+        let text = serde_json::to_vec(all).map_err(|e| e.to_string())?;
+        // 网址里可能带口令
+        write_private(self.saved, &text).map_err(|e| {
+            trf!(
+                "无法保存原来的自动代理配置（PAC）：{e}",
+                "Cannot save the previous automatic proxy configuration (PAC): {e}"
+            )
+        })
+    }
+
+    fn put_aside(&self, place: &str) -> Result<(), String> {
+        // 没开：可能本来就没有，也可能是上次关的。记着的不动
+        let Some(Some(was)) = (self.get)(place) else {
+            return Ok(());
+        };
+        let mut all = self.load();
+        all.insert(place.into(), was);
+        self.save(&all)?; // 先记下再关，中途被杀也还原得回来
+        (self.set)(place, None)?;
+        // 公司统一管理的设置，命令说成了也可能没变
+        match (self.get)(place) {
+            Some(Some(_)) => Err(tr!(
+                "系统里的自动代理配置（PAC）关不掉，它会盖过 CantaBox 的代理",
+                "The automatic proxy configuration (PAC) cannot be turned off, and it overrides the CantaBox proxy"
+            )
+            .into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// `taken`：别的代理软件已经接了手，放回去会盖过它，只把记着的去掉
+    fn put_back(&self, place: &str, taken: bool) -> Result<(), String> {
+        let mut all = self.load();
+        let Some(was) = all.remove(place) else {
+            return Ok(());
+        };
+        let r = match (self.get)(place) {
+            _ if taken => Ok(()),
+            // 读不出来的留着，下次再试
+            None => return Ok(()),
+            // 已经有人打开了，按现在的
+            Some(Some(_)) => Ok(()),
+            Some(None) => (self.set)(place, Some(&was)),
+        };
+        r.and_then(|()| self.save(&all)).map_err(|e| {
+            trf!(
+                "原来的自动代理配置（PAC）没有恢复：{e}",
+                "The previous automatic proxy configuration (PAC) was not restored: {e}"
+            )
+        })
+    }
+}
+
 #[cfg(unix)]
 fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let o = Command::new(cmd)
@@ -118,20 +199,26 @@ pub fn macos_services(out: &str) -> Vec<String> {
         .collect()
 }
 
-/// `networksetup -get…proxy` 的输出：代理开着并且指向本机的 `port` 吗。认不出格式是 None
-fn macos_points_to(out: &str, port: u16) -> Option<bool> {
-    let field = |name: &str| {
-        out.lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
-            .map(str::trim)
-    };
-    let enabled = field("Enabled")? == "Yes";
-    Some(enabled && field("Server")? == HOST && field("Port")? == port.to_string())
+/// `networksetup -get…` 的输出里的一行
+fn macos_field<'a>(out: &'a str, name: &str) -> Option<&'a str> {
+    out.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+        .map(str::trim)
 }
 
+/// `networksetup -get…proxy` 的输出：（开着吗，指向本机的 `port` 吗）。认不出格式是 None
+fn macos_points_to(out: &str, port: u16) -> Option<(bool, bool)> {
+    let field = |name| macos_field(out, name);
+    Some((
+        field("Enabled")? == "Yes",
+        field("Server")? == HOST && field("Port")? == port.to_string(),
+    ))
+}
+
+/// `saved`：原来的自动代理设置记在哪个文件里，见 `Pac`
 #[cfg(target_os = "macos")]
-pub fn set(port: u16, on: bool, bypass: &[String]) -> Result<(), String> {
-    macos_set(&|args| run("networksetup", args), port, on, bypass)
+pub fn set(saved: &Path, port: u16, on: bool, bypass: &[String]) -> Result<(), String> {
+    macos_set(&|args| run("networksetup", args), saved, port, on, bypass)
 }
 
 /// 现在生效的是不是我们。没网、读不出来是 None。
@@ -173,7 +260,7 @@ fn macos_now(out: &str, port: u16) -> Option<Now> {
         get(&format!("{k}Enable")) == Some("1")
             && get(&format!("{k}Proxy")) == Some(HOST)
             && get(&format!("{k}Port")) == Some(&port)
-    });
+    }) && get("ProxyAutoConfigEnable") != Some("1"); // 见 `Pac`
     let primary = get("PrimaryService")?.into();
     Some(Now { primary, ours })
 }
@@ -185,6 +272,7 @@ fn macos_now(out: &str, port: u16) -> Option<Now> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn macos_set(
     networksetup: &dyn Fn(&[&str]) -> Result<String, String>,
+    saved: &Path,
     port: u16,
     on: bool,
     bypass: &[String],
@@ -193,30 +281,48 @@ fn macos_set(
     let services = macos_services(&networksetup(&["-listallnetworkservices"])?);
     let p = port.to_string();
     let bypass = [&bypass_list(), bypass].concat();
+    let pac = Pac {
+        saved,
+        get: &|svc| {
+            let out = networksetup(&["-getautoproxyurl", svc]).ok()?;
+            let url = macos_field(&out, "URL").unwrap_or_default();
+            Some((macos_field(&out, "Enabled")? == "Yes").then(|| url.into()))
+        },
+        // 关掉时网址还留在系统里，再打开就行
+        set: &|svc, on| {
+            let state = if on.is_some() { "on" } else { "off" };
+            networksetup(&["-setautoproxystate", svc, state]).map(drop)
+        },
+    };
+    let pac_failed = Cell::new(false);
     let turn_on = |svc: &str| {
         for k in KINDS {
             networksetup(&[&format!("-set{k}"), svc, HOST, &p])?;
         }
         let mut args = vec!["-setproxybypassdomains", svc];
         args.extend(bypass.iter().map(String::as_str));
-        networksetup(&args).map(drop)
+        networksetup(&args)?;
+        pac.put_aside(svc).inspect_err(|_| pac_failed.set(true))
     };
     let turn_off = |svc: &str| {
-        let mut r = Ok(());
+        let (mut r, mut taken) = (Ok(()), false);
         for k in KINDS {
             let now = networksetup(&[&format!("-get{k}"), svc]).ok();
-            let ours = now.as_deref().and_then(|o| macos_points_to(o, port));
-            if ours == Some(false) {
+            let now = now.as_deref().and_then(|o| macos_points_to(o, port));
+            if let Some((enabled, ours)) = now
+                && !(enabled && ours)
+            {
+                taken |= enabled;
                 continue;
             }
             if let Err(e) = networksetup(&[&format!("-set{k}state"), svc, "off"])
                 // 状态都读不出来的，多半是不支持代理的服务
-                && ours.is_some()
+                && now.is_some()
             {
                 r = Err(e);
             }
         }
-        r
+        r.and(pac.put_back(svc, taken))
     };
     let failed: Vec<String> = services
         .iter()
@@ -230,7 +336,8 @@ fn macos_set(
         return Ok(());
     }
     if on {
-        if failed.len() < services.len() {
+        // PAC 没关掉的那个多半正在用，流量全照 PAC 走，不能说成开了
+        if failed.len() < services.len() && !pac_failed.get() {
             eprintln!(
                 "cantabox-gui: 部分网络服务没设上系统代理: {}",
                 failed.join("; ")
@@ -247,43 +354,116 @@ fn macos_set(
 #[cfg(windows)]
 const WINDOWS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
+/// 注册表 `WINDOWS_KEY` 下的值
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+enum Val {
+    Sz(String),
+    Dword(u32),
+}
+
+/// 读写这些值，读不到、要删掉都是 None。测试换成假的
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Registry<'a> {
+    get: &'a dyn Fn(&str) -> Option<Val>,
+    set: SetVal<'a>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+type SetVal<'a> = &'a dyn Fn(&str, Option<Val>) -> Result<(), String>;
+
 #[cfg(windows)]
-pub fn set(port: u16, on: bool, bypass: &[String]) -> Result<(), String> {
-    use crate::platform::windows::{Reg, proxy_changed, reg_get_sz, reg_set};
-    let set = |name: &str, value: Reg| match reg_set(WINDOWS_KEY, name, value) {
-        0 => Ok(()),
-        code => Err(trf!(
-            "写系统代理设置失败：错误 {code}",
-            "Cannot write the system proxy settings: error {code}"
-        )),
-    };
-    let ours = format!("{HOST}:{port}");
-    if !on && reg_get_sz(WINDOWS_KEY, "ProxyServer").is_some_and(|now| now != ours) {
-        return Ok(()); // 别的代理软件后来改过的不动（同 `macos_set`）
-    }
-    if on {
-        set("ProxyServer", Reg::Sz(&ours))?;
-        let list = [&bypass_list(), bypass].concat().join(";");
-        set("ProxyOverride", Reg::Sz(&format!("{list};<local>")))?;
-    }
-    set("ProxyEnable", Reg::Dword(on.into()))?;
-    proxy_changed();
-    Ok(())
+const REGISTRY: Registry = Registry {
+    get: &|name| {
+        use crate::platform::windows::{reg_get_dword, reg_get_sz};
+        let text = reg_get_sz(WINDOWS_KEY, name).map(Val::Sz);
+        text.or_else(|| reg_get_dword(WINDOWS_KEY, name).map(Val::Dword))
+    },
+    set: &|name, value| {
+        use crate::platform::windows::{Reg, reg_delete, reg_set};
+        let code = match &value {
+            Some(Val::Sz(s)) => reg_set(WINDOWS_KEY, name, Reg::Sz(s)),
+            Some(Val::Dword(n)) => reg_set(WINDOWS_KEY, name, Reg::Dword(*n)),
+            None => reg_delete(WINDOWS_KEY, name),
+        };
+        match code {
+            0 => Ok(()),
+            code => Err(trf!(
+                "写系统代理设置失败：错误 {code}",
+                "Cannot write the system proxy settings: error {code}"
+            )),
+        }
+    },
+};
+
+#[cfg(windows)]
+pub fn set(saved: &Path, port: u16, on: bool, bypass: &[String]) -> Result<(), String> {
+    let r = windows_set(&REGISTRY, saved, port, on, bypass);
+    crate::platform::windows::proxy_changed();
+    r
 }
 
 /// 没开防篡改就不用看：系统代理不分网卡，换网络不会丢
 #[cfg(windows)]
 pub fn now(port: u16, guard: bool) -> Option<Now> {
-    use crate::platform::windows::{reg_get_dword, reg_get_sz};
     if !guard {
         return None;
     }
-    let ours = all_ours([
-        reg_get_dword(WINDOWS_KEY, "ProxyEnable").map(|n| n == 1),
-        reg_get_sz(WINDOWS_KEY, "ProxyServer").map(|now| now == format!("{HOST}:{port}")),
-    ])?;
+    let ours = windows_ours(&REGISTRY, port)?;
     let primary = String::new();
     Some(Now { primary, ours })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_ours(reg: &Registry, port: u16) -> Option<bool> {
+    let server = Val::Sz(format!("{HOST}:{port}"));
+    all_ours([
+        (reg.get)("ProxyEnable").map(|v| v == Val::Dword(1)),
+        (reg.get)("ProxyServer").map(|v| v == server),
+        Some(windows_pac(reg).is_none()),
+    ])
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_pac(reg: &Registry) -> Option<String> {
+    match (reg.get)("AutoConfigURL") {
+        Some(Val::Sz(url)) if !url.is_empty() => Some(url),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_set(
+    reg: &Registry,
+    saved: &Path,
+    port: u16,
+    on: bool,
+    bypass: &[String],
+) -> Result<(), String> {
+    let ours = Val::Sz(format!("{HOST}:{port}"));
+    let pac = Pac {
+        saved,
+        get: &|_| Some(windows_pac(reg)),
+        set: &|_, url| (reg.set)("AutoConfigURL", url.map(|u| Val::Sz(u.into()))),
+    };
+    let enable = |on: bool| (reg.set)("ProxyEnable", Some(Val::Dword(on.into())));
+    if on {
+        (reg.set)("ProxyServer", Some(ours))?;
+        let list = [&bypass_list(), bypass].concat().join(";");
+        (reg.set)("ProxyOverride", Some(Val::Sz(format!("{list};<local>"))))?;
+        let r = pac.put_aside("").and_then(|()| enable(true));
+        if r.is_err() {
+            let _ = pac.put_back("", false);
+        }
+        return r;
+    }
+    let foreign = (reg.get)("ProxyServer").is_some_and(|now| now != ours);
+    let enabled = (reg.get)("ProxyEnable") == Some(Val::Dword(1));
+    if !foreign {
+        // 别的代理软件后来改过的不动（同 `macos_set`）
+        enable(false)?;
+    }
+    pac.put_back("", foreign && enabled)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -292,11 +472,11 @@ fn is_kde() -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn set(port: u16, on: bool, bypass: &[String]) -> Result<(), String> {
+pub fn set(saved: &Path, port: u16, on: bool, bypass: &[String]) -> Result<(), String> {
     if is_kde() {
-        return kde_set(&run, port, on, bypass);
+        return kde_set(&run, saved, port, on, bypass);
     }
-    gnome_set(&|args| run("gsettings", args), port, on, bypass)
+    gnome_set(&|args| run("gsettings", args), saved, port, on, bypass)
 }
 
 /// 没开防篡改就不用看：系统代理不分网卡，换网络不会丢
@@ -345,11 +525,22 @@ fn gnome_ours(gsettings: &dyn Fn(&[&str]) -> Result<String, String>, port: u16) 
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn gnome_set(
     gsettings: &dyn Fn(&[&str]) -> Result<String, String>,
+    saved: &Path,
     port: u16,
     on: bool,
     bypass: &[String],
 ) -> Result<(), String> {
     let set = |schema: &str, key: &str, val: &str| gsettings(&["set", schema, key, val]).map(drop);
+    let mode = || {
+        let now = gsettings(&["get", GNOME_ROOT, "mode"]).ok()?;
+        Some(now.trim().trim_matches('\'').to_string())
+    };
+    // 手动、自动只能选一样
+    let pac = Pac {
+        saved,
+        get: &|_| Some(mode()?).map(|m| (m == "auto").then_some(m)),
+        set: &|_, auto| set(GNOME_ROOT, "mode", auto.unwrap_or("none")),
+    };
     if on {
         for s in ["http", "https", "socks"] {
             let schema = format!("{GNOME_ROOT}.{s}");
@@ -366,10 +557,20 @@ fn gnome_set(
             "ignore-hosts",
             &format!("[{}]", hosts.join(", ")),
         )?;
-    } else if gnome_ours(gsettings, port) == Some(false) {
-        return Ok(()); // 别的代理软件后来改过，不动（同 `macos_set`）
+        let r = pac
+            .put_aside("")
+            .and_then(|()| set(GNOME_ROOT, "mode", "manual"));
+        if r.is_err() {
+            let _ = pac.put_back("", false);
+        }
+        return r;
     }
-    set(GNOME_ROOT, "mode", if on { "manual" } else { "none" })
+    if gnome_ours(gsettings, port) == Some(false) {
+        // 别的代理软件后来改过，不动（同 `macos_set`）
+        return pac.put_back("", mode().as_deref() == Some("manual"));
+    }
+    set(GNOME_ROOT, "mode", "none")?;
+    pac.put_back("", false)
 }
 
 /// 跑一条命令：名字、参数 → 标准输出
@@ -404,8 +605,36 @@ fn kde_ours(cmd: KdeCmd, port: u16) -> Option<bool> {
 
 /// `cmd` 是参数，理由同 `macos_set`。键名与格式对过 KDE 与 Chromium 的源码，没在真机上跑过
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
-fn kde_set(cmd: KdeCmd, port: u16, on: bool, bypass: &[String]) -> Result<(), String> {
+fn kde_set(
+    cmd: KdeCmd,
+    saved: &Path,
+    port: u16,
+    on: bool,
+    bypass: &[String],
+) -> Result<(), String> {
     let set = |key: &str, val: &str| kde_config(cmd, "kwriteconfig", &[key, val]).map(drop);
+    let kind = || {
+        let now = kde_config(cmd, "kreadconfig", &["ProxyType"]).ok()?;
+        Some(now.trim().to_string())
+    };
+    // 几种方式只能选一样：0 不用，1 手动，其余是 PAC、自动发现、环境变量
+    let pac = Pac {
+        saved,
+        get: &|_| Some(kind()?).map(|k| (!["", "0", "1"].contains(&k.as_str())).then_some(k)),
+        set: &|_, auto| set("ProxyType", auto.unwrap_or("0")),
+    };
+    // 让在跑的 KDE 程序重读；通知不到的要重开才生效，不算失败
+    let reload = || {
+        let _ = cmd(
+            "dbus-send",
+            &[
+                "--type=signal",
+                "/KIO/Scheduler",
+                "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+                "string:",
+            ],
+        );
+    };
     if on {
         set("httpProxy", &kde_address("http", port))?;
         set("httpsProxy", &kde_address("http", port))?;
@@ -418,26 +647,34 @@ fn kde_set(cmd: KdeCmd, port: u16, on: bool, bypass: &[String]) -> Result<(), St
         set("NoProxyFor", &hosts.join(","))?;
         // 为真时上面那项的意思反过来：只有名单里的才走代理
         set("ReversedException", "false")?;
-    } else if kde_ours(cmd, port) == Some(false) {
+        let r = pac.put_aside("").and_then(|()| set("ProxyType", "1"));
+        if r.is_err() {
+            let _ = pac.put_back("", false);
+        }
+        reload();
+        return r;
+    }
+    let foreign = kde_ours(cmd, port) == Some(false);
+    if foreign && pac.load().is_empty() {
         return Ok(()); // 别的代理软件后来改过，不动（同 `macos_set`）
     }
-    set("ProxyType", if on { "1" } else { "0" })?;
-    // 让在跑的 KDE 程序重读；通知不到的要重开才生效，不算失败
-    let _ = cmd(
-        "dbus-send",
-        &[
-            "--type=signal",
-            "/KIO/Scheduler",
-            "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
-            "string:",
-        ],
-    );
-    Ok(())
+    if !foreign {
+        set("ProxyType", "0")?;
+    }
+    let r = pac.put_back("", foreign && kind().as_deref() == Some("1"));
+    reload();
+    r
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    /// 没有记过东西的文件
+    fn saved() -> std::path::PathBuf {
+        "/nonexistent/pac.json".into()
+    }
 
     #[test]
     fn proxy_env_cases() {
@@ -504,6 +741,9 @@ mod tests {
                     if args == ["-listallnetworkservices"] {
                         return Ok(format!("说明\n{}\n*Off\n", ALL.join("\n")));
                     }
+                    if args[0] == "-getautoproxyurl" {
+                        return Ok("URL: (null)\nEnabled: No\n".into());
+                    }
                     calls.borrow_mut().push(args[..2].join(" "));
                     match args[0].starts_with("-get") {
                         true => Ok(format!(
@@ -517,7 +757,7 @@ mod tests {
                         false => Ok(String::new()),
                     }
                 };
-                let r = macos_set(&fake, 7890, on, &[]);
+                let r = macos_set(&fake, &saved(), 7890, on, &[]);
                 let what = format!("{bad:?} enabled={enabled} on={on}: {r:?}");
                 match want {
                     Ok(()) => assert!(r.is_ok(), "{what}"),
@@ -545,7 +785,7 @@ mod tests {
         let broken = |_: &[&str]| Err("列不出服务".to_string());
         for on in [true, false] {
             assert!(
-                macos_set(&broken, 7890, on, &[]).is_err(),
+                macos_set(&broken, &saved(), 7890, on, &[]).is_err(),
                 "列不出服务 on={on}"
             );
         }
@@ -579,7 +819,7 @@ mod tests {
                     "Enabled: {on}\nServer: {host}\nPort: {port}\nAuthenticated Proxy Enabled: 0\n"
                 ))
             };
-            macos_set(&macos, 7890, false, &[]).unwrap();
+            macos_set(&macos, &saved(), 7890, false, &[]).unwrap();
             let want = if off { 3 } else { 0 };
             assert_eq!(calls.borrow().len(), want, "macOS {now:?}: {calls:?}");
 
@@ -596,7 +836,7 @@ mod tests {
                     _ => format!("{port}\n"),
                 })
             };
-            gnome_set(&gnome, 7890, false, &[]).unwrap();
+            gnome_set(&gnome, &saved(), 7890, false, &[]).unwrap();
             let want: &[&str] = if off {
                 &["org.gnome.system.proxy mode none"]
             } else {
@@ -621,8 +861,261 @@ mod tests {
             };
             assert_eq!(kde_ours(&kde, 7890), ours, "KDE {now:?}");
             calls.borrow_mut().clear();
-            kde_set(&kde, 7890, false, &[]).unwrap();
+            kde_set(&kde, &saved(), 7890, false, &[]).unwrap();
             assert_eq!(calls.borrow().is_empty(), !off, "KDE {now:?}: {calls:?}");
+        }
+    }
+
+    const PAC: &str = "http://pac.example/x.pac";
+
+    /// 一台假机器，按各平台自己的命令读写
+    enum Fake {
+        /// 网络服务 → （手动代理指着谁, PAC 开着吗）
+        Mac(RefCell<BTreeMap<&'static str, (Option<String>, bool)>>),
+        Win(RefCell<BTreeMap<String, Val>>),
+        /// 两种 Linux 桌面都是在几种方式里选一种
+        Gnome(RefCell<BTreeMap<String, String>>),
+        Kde(RefCell<BTreeMap<String, String>>),
+    }
+
+    impl Fake {
+        /// 开着 PAC 的四台
+        fn with_pac() -> [Fake; 4] {
+            let map = |kv: &[(&str, &str)]| {
+                RefCell::new(
+                    kv.iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                )
+            };
+            let win = [("AutoConfigURL".to_string(), Val::Sz(PAC.into()))];
+            [
+                Fake::Mac(RefCell::new(
+                    [("LAN", (None, false)), ("Wi-Fi", (None, true))].into(),
+                )),
+                Fake::Win(RefCell::new(win.into())),
+                Fake::Gnome(map(&[("org.gnome.system.proxy mode", "auto")])),
+                Fake::Kde(map(&[("ProxyType", "2")])),
+            ]
+        }
+
+        /// `broken` 是改不动的那一步
+        fn set(&self, saved: &Path, on: bool, broken: &str) -> Result<(), String> {
+            let fail = |step: &str| match !broken.is_empty() && step.contains(broken) {
+                true => Err("模拟失败".to_string()),
+                false => Ok(String::new()),
+            };
+            match self {
+                Fake::Mac(all) => macos_set(
+                    &|args| {
+                        let mut all = all.borrow_mut();
+                        if args[0] == "-listallnetworkservices" {
+                            let names: Vec<_> = all.keys().copied().collect();
+                            return Ok(format!("说明\n{}\n", names.join("\n")));
+                        }
+                        let (manual, pac) = all.get_mut(args[1]).unwrap();
+                        let yes = |on: bool| if on { "Yes" } else { "No" };
+                        match args[0] {
+                            "-getautoproxyurl" => {
+                                return Ok(format!("URL: {PAC}\nEnabled: {}\n", yes(*pac)));
+                            }
+                            get if get.starts_with("-get") => {
+                                let (host, port) =
+                                    manual.as_deref().unwrap_or(":0").split_once(':').unwrap();
+                                let on = yes(manual.is_some());
+                                return Ok(format!(
+                                    "Enabled: {on}\nServer: {host}\nPort: {port}\n"
+                                ));
+                            }
+                            _ => {}
+                        }
+                        fail(&args.join(" "))?;
+                        match args[0] {
+                            "-setautoproxystate" => *pac = args[2] == "on",
+                            "-setproxybypassdomains" => {}
+                            state if state.ends_with("state") => *manual = None,
+                            _ => *manual = Some(args[2..].join(":")),
+                        }
+                        Ok(String::new())
+                    },
+                    saved,
+                    7890,
+                    on,
+                    &[],
+                ),
+                Fake::Win(all) => windows_set(
+                    &Registry {
+                        get: &|name| all.borrow().get(name).cloned(),
+                        set: &|name, value| {
+                            fail(name)?;
+                            match value {
+                                Some(v) => all.borrow_mut().insert(name.into(), v),
+                                None => all.borrow_mut().remove(name),
+                            };
+                            Ok(())
+                        },
+                    },
+                    saved,
+                    7890,
+                    on,
+                    &[],
+                ),
+                Fake::Gnome(all) => gnome_set(
+                    &|args| {
+                        let key = args[1..3].join(" ");
+                        if args[0] == "get" {
+                            let all = all.borrow();
+                            return Ok(format!("'{}'\n", all.get(&key).map_or("", String::as_str)));
+                        }
+                        fail(&args.join(" "))?;
+                        all.borrow_mut().insert(key, args[3].into());
+                        Ok(String::new())
+                    },
+                    saved,
+                    7890,
+                    on,
+                    &[],
+                ),
+                Fake::Kde(all) => kde_set(
+                    &|cmd, args| {
+                        if cmd.starts_with("kreadconfig") {
+                            return Ok(all.borrow().get(args[5]).cloned().unwrap_or_default());
+                        }
+                        fail(&args.join(" "))?;
+                        if cmd.starts_with("kwriteconfig") {
+                            all.borrow_mut().insert(args[5].into(), args[6].into());
+                        }
+                        Ok(String::new())
+                    },
+                    saved,
+                    7890,
+                    on,
+                    &[],
+                ),
+            }
+        }
+
+        /// （有没有手动代理开着, PAC 开着吗）
+        fn now(&self) -> (bool, bool) {
+            match self {
+                Fake::Mac(all) => {
+                    let all = all.borrow();
+                    assert!(!all["LAN"].1, "原来没开的不能打开");
+                    (all["Wi-Fi"].0.is_some(), all["Wi-Fi"].1)
+                }
+                Fake::Win(all) => {
+                    let all = all.borrow();
+                    let pac = all.get("AutoConfigURL");
+                    assert!(pac.is_none_or(|v| *v == Val::Sz(PAC.into())), "{pac:?}");
+                    (
+                        all.get("ProxyEnable") == Some(&Val::Dword(1)),
+                        pac.is_some(),
+                    )
+                }
+                Fake::Gnome(all) => {
+                    let all = all.borrow();
+                    let mode = &all["org.gnome.system.proxy mode"];
+                    (mode == "manual", mode == "auto")
+                }
+                Fake::Kde(all) => {
+                    let all = all.borrow();
+                    (all["ProxyType"] == "1", all["ProxyType"] == "2")
+                }
+            }
+        }
+
+        /// 别的代理软件把手动代理改成了它的
+        fn taken_over(&self) {
+            let set = |all: &RefCell<BTreeMap<String, String>>, k: &str, v: &str| {
+                all.borrow_mut().insert(k.into(), v.into())
+            };
+            match self {
+                Fake::Mac(all) => {
+                    all.borrow_mut().get_mut("Wi-Fi").unwrap().0 = Some("127.0.0.1:7897".into())
+                }
+                Fake::Win(all) => {
+                    let v = Val::Sz("127.0.0.1:7897".into());
+                    all.borrow_mut().insert("ProxyServer".into(), v);
+                }
+                Fake::Gnome(all) => {
+                    set(all, "org.gnome.system.proxy.http port", "7897");
+                }
+                Fake::Kde(all) => {
+                    set(all, "httpProxy", "http://127.0.0.1 7897");
+                }
+            }
+        }
+    }
+
+    /// PAC 排在手动代理前面，不关掉的话我们设了也没用；关系统代理时要还回去。
+    /// 开两次是托盘被杀、下次启动又设一遍：记着的不能被盖掉
+    #[test]
+    fn pac_is_put_aside_and_put_back() {
+        for times in [1, 2] {
+            for m in Fake::with_pac() {
+                let d = tempfile::tempdir().unwrap();
+                let saved = d.path().join("pac.json");
+                for _ in 0..times {
+                    m.set(&saved, true, "").unwrap();
+                    assert_eq!(m.now(), (true, false));
+                }
+                m.set(&saved, false, "").unwrap();
+                assert_eq!(m.now(), (false, true));
+                assert!(!saved.exists(), "还原了就不留");
+                // 之后用户自己关掉了 PAC：再开关一次不能又给打开
+                match &m {
+                    Fake::Mac(all) => all.borrow_mut().get_mut("Wi-Fi").unwrap().1 = false,
+                    Fake::Win(all) => drop(all.borrow_mut().remove("AutoConfigURL")),
+                    Fake::Gnome(all) => drop(
+                        all.borrow_mut()
+                            .insert("org.gnome.system.proxy mode".into(), "none".into()),
+                    ),
+                    Fake::Kde(all) => drop(all.borrow_mut().insert("ProxyType".into(), "0".into())),
+                }
+                m.set(&saved, true, "").unwrap();
+                m.set(&saved, false, "").unwrap();
+                assert_eq!(m.now(), (false, false));
+            }
+        }
+    }
+
+    /// 别的代理软件接了手：放回 PAC 会盖过它，不动，也不再记着
+    #[test]
+    fn pac_stays_off_when_another_proxy_took_over() {
+        for m in Fake::with_pac() {
+            let d = tempfile::tempdir().unwrap();
+            let saved = d.path().join("pac.json");
+            m.set(&saved, true, "").unwrap();
+            m.taken_over();
+            m.set(&saved, false, "").unwrap();
+            assert_eq!(m.now(), (true, false));
+            assert!(!saved.exists());
+        }
+    }
+
+    /// 没设成要放回去；没放回去的记着，下次再试。记不下来就不关：关了就再也还不回去
+    #[test]
+    fn pac_survives_failures() {
+        let steps = [
+            ["-setwebproxy ", "-setautoproxystate Wi-Fi on"],
+            ["ProxyEnable", "AutoConfigURL"],
+            ["mode manual", "mode auto"],
+            ["ProxyType 1", "ProxyType 2"],
+        ];
+        for (m, [on, back]) in Fake::with_pac().into_iter().zip(steps) {
+            let d = tempfile::tempdir().unwrap();
+            let saved = d.path().join("pac.json");
+            m.set(&saved, true, on).unwrap_err();
+            assert_eq!(m.now(), (false, true), "没设成");
+            m.set(Path::new("/nonexistent/pac.json"), true, "")
+                .unwrap_err();
+            assert_eq!(m.now(), (false, true), "记不下来");
+
+            m.set(&saved, true, "").unwrap();
+            m.set(&saved, false, back).unwrap_err();
+            assert_eq!(m.now(), (false, false));
+            m.set(&saved, false, "").unwrap();
+            assert_eq!(m.now(), (false, true), "再试一次");
         }
     }
 
@@ -639,7 +1132,7 @@ mod tests {
             }
             _ => Ok(String::new()),
         };
-        macos_set(&macos, 7890, true, &extra).unwrap();
+        macos_set(&macos, &saved(), 7890, true, &extra).unwrap();
         let want = format!("{},*.corp.example,10.8.0.0/16", bypass_list().join(","));
         assert_eq!(*seen.borrow(), want);
 
@@ -649,7 +1142,7 @@ mod tests {
             }
             Ok(String::new())
         };
-        gnome_set(&gnome, 7890, true, &extra).unwrap();
+        gnome_set(&gnome, &saved(), 7890, true, &extra).unwrap();
         assert_eq!(
             *seen.borrow(),
             "['localhost', '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '*.corp.example', '10.8.0.0/16']"
@@ -665,13 +1158,16 @@ mod tests {
                 if !missing.is_empty() && cmd.ends_with(missing) {
                     return Err(format!("没有 {cmd}"));
                 }
+                if cmd.starts_with("kreadconfig") {
+                    return Ok(String::new());
+                }
                 calls.borrow_mut().push(format!("{cmd} {}", args.join(" ")));
                 // 通知不到也只是在跑的程序要重开，不算没设上
                 (cmd != "dbus-send")
                     .then(String::new)
                     .ok_or("没有总线".into())
             };
-            kde_set(&kde, 7890, true, &extra).unwrap();
+            kde_set(&kde, &saved(), 7890, true, &extra).unwrap();
             let write =
                 |kv: &str| format!("{tool} --file kioslaverc --group Proxy Settings --key {kv}");
             assert_eq!(
@@ -690,7 +1186,7 @@ mod tests {
             );
         }
         let none = |cmd: &str, _: &[&str]| Err(format!("没有 {cmd}"));
-        let e = kde_set(&none, 7890, true, &[]).unwrap_err();
+        let e = kde_set(&none, &saved(), 7890, true, &[]).unwrap_err();
         assert!(e.contains("kwriteconfig6"), "{e}");
     }
 
@@ -739,6 +1235,21 @@ mod tests {
             // 只有 IPv6 的网络
             (format!("{none}{ip}{on}"), now("AAAA-1", true)),
             (format!("{ip}{none}{none}"), now("AAAA-1", false)),
+            // 自动代理配置（PAC）排在手动设的前面，它开着我们就没生效
+            (
+                format!(
+                    "{ip}{none}{}",
+                    on.replacen("__SCOPED__", "ProxyAutoConfigEnable : 1\n  __SCOPED__", 1)
+                ),
+                now("AAAA-1", false),
+            ),
+            (
+                format!(
+                    "{ip}{none}{}",
+                    on.replacen("__SCOPED__", "ProxyAutoConfigEnable : 0\n  __SCOPED__", 1)
+                ),
+                now("AAAA-1", true),
+            ),
             // 没网：谁都没生效，不能当成被改掉
             (format!("{none}{none}{off}"), None),
             (String::new(), None),
@@ -827,9 +1338,9 @@ mod tests {
             )
             .unwrap()
         };
-        set(7890, true, &[]).unwrap();
+        set(&saved(), 7890, true, &[]).unwrap();
         let on = get();
-        set(7890, false, &[]).unwrap();
+        set(&saved(), 7890, false, &[]).unwrap();
         let off = get();
         assert!(
             on.contains("Enabled: Yes") && on.contains("127.0.0.1") && on.contains("7890"),
