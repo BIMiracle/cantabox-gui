@@ -585,9 +585,14 @@ pub(crate) fn reject_endpoint_inbound(out: &mut Map<String, J>) {
     rules.insert(0, block);
 }
 
+/// 旁路由时内核 TUN 的网卡名。固定下来，服务才认得出哪块是内核自己的、不列进排除清单（`service::gateway::exclude`）：
+/// 按“是不是 TUN”认的话，本机上别的 VPN（OpenVPN、ZeroTier、n2n）那边的设备也能用上这台机器的代理
+pub(crate) const SIDE_TUN: &str = "cbxtun";
+
 /// sing-box `tun` 入站的白名单（设计 §4.4、§5）：订阅是不可信内容，`auto_redirect` 会装 nftables 规则、
 /// `platform`、`set_system_proxy`、`interface_name` 等会改系统设置或网卡名，一律丢掉。
-/// `auto_redirect` 只在 `gateway`（旁路由）时由我们写上，连同不接管的网卡 `exclude_interface`（见 `clean_tun`）。
+/// `auto_redirect` 只在 `gateway`（旁路由）时由我们写上，连同网卡名 `SIDE_TUN`、不接管的网卡
+/// `exclude_interface`（见 `clean_tun`）。
 /// 托盘生成配置与服务 `harden` 都调它。`tag` 由调用方定（要沿用订阅里的，让按 `inbound` 匹配的规则继续生效）。
 /// `stack` 缺省 `system`：与 mihomo 一侧的取值一致（phase1 报告）。
 /// `address` 里 IPv4、IPv6 缺哪个补哪个：sing-box 只给网卡上有地址的那种加路由，缺了就全部直连。
@@ -628,6 +633,7 @@ pub(crate) fn clean_tun_inbound(i: &J, no_ipv6: bool, gateway: Option<&[String]>
     out.insert("type".into(), "tun".into());
     out.insert("auto_route".into(), true.into());
     if let Some(others) = gateway {
+        out.insert("interface_name".into(), SIDE_TUN.into());
         out.insert("auto_redirect".into(), true.into());
         // 同 `clean_tun`
         if !others.is_empty() {
@@ -768,7 +774,7 @@ pub fn wants_tun(f: Flavor, body: &str) -> bool {
 
 /// mihomo `tun` 块的白名单（设计 §4.4、§5）：订阅是不可信内容，`device`、`file-descriptor`、
 /// `auto-redirect` 等会改网卡名、接管别人的描述符或装 nftables 规则，一律丢掉。
-/// `auto-redirect` 只在 `gateway`（旁路由）时由我们写上。
+/// `auto-redirect` 只在 `gateway`（旁路由）时由我们写上，网卡名那时也由我们定（`SIDE_TUN`）。
 /// 托盘生成配置与服务 `harden` 都调它，两边口径一致。
 /// 不变式（这里与 `clean_tun_inbound` 都是）：永远不放行“接管继承来的描述符”的字段（mihomo `tun.file-descriptor`）。
 /// macOS 上 accept 与设 CLOEXEC 是两步，服务起的内核可能继承到别的客户端连接的描述符，放行就等于让配置去接管它们。
@@ -805,6 +811,7 @@ pub(crate) fn clean_tun(t: &Mapping, gateway: Option<&[String]>) -> Mapping {
         out.insert(k.into(), true.into());
     }
     if let Some(others) = gateway {
+        out.insert("device".into(), SIDE_TUN.into());
         out.insert("auto-redirect".into(), true.into());
         if !others.is_empty() {
             let list = others.iter().map(|n| Value::from(n.as_str())).collect();
@@ -2366,8 +2373,8 @@ mod tests {
     /// 只接管哪些（`include-interface`）会让本机自己的流量绕开内核（虚拟机上实测），任何时候都不能出现
     #[test]
     fn gateway_excludes_the_other_nics() {
-        let sub = "tun: {include-interface: [eth0], exclude-interface: [eth9]}\nproxies: []";
-        let sub_sb = r#"{"inbounds": [{"type": "tun", "include_interface": ["eth0"], "exclude_interface": ["eth9"]}], "outbounds": []}"#;
+        let sub = "tun: {device: tun7, include-interface: [eth0], exclude-interface: [eth9]}\nproxies: []";
+        let sub_sb = r#"{"inbounds": [{"type": "tun", "interface_name": "tun7", "include_interface": ["eth0"], "exclude_interface": ["eth9"]}], "outbounds": []}"#;
         let two = || vec!["ppp0".to_string(), "wlan0".into()];
         for (gateway, others, want) in [
             (false, two(), None),
@@ -2382,13 +2389,17 @@ mod tests {
             let list = |v: Option<&Value>| {
                 v.map(|v| serde_yaml_ng::from_value::<Vec<String>>(v.clone()).unwrap())
             };
+            // 内核的 TUN 用固定的名字，排除清单靠名字认出它（别的 TUN 都要排除）
+            let name = gateway.then_some("cbxtun");
             let out = parse(&build(sub, &tun_on(), &p).unwrap()).unwrap();
             assert_eq!(list(out["tun"].get("include-interface")), None);
             assert_eq!(list(out["tun"].get("exclude-interface")), want, "{gateway}");
+            assert_eq!(out["tun"].get("device").and_then(Value::as_str), name);
 
             let out = build_singbox(sub_sb, &tun_on(), &p, "c").unwrap();
             let t = &serde_json::from_str::<J>(&out).unwrap()["inbounds"][1];
             assert_eq!(t["type"], "tun");
+            assert_eq!(t.get("interface_name").and_then(J::as_str), name);
             assert!(t.get("include_interface").is_none(), "{t}");
             let got = t
                 .get("exclude_interface")

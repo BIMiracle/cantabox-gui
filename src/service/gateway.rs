@@ -9,6 +9,7 @@
 //! 停用倒着来：`ip_forward` 最先写回（写它会连带改每块网卡的 `forwarding` 和 `accept_redirects`），再把记下的
 //! 逐个写回（sing-box 会改 `rp_filter`、IPv6 转发、`accept_ra`，而且不还原），都成了才删记录，最后删规则。
 //! 内核自己退出时不还原：旁路由开着、内核没在跑就该断网（计划取舍 8）。
+use crate::config::SIDE_TUN;
 use crate::store::write_private;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -97,11 +98,17 @@ fn read(root: &Path, key: &str) -> io::Result<String> {
 
 /// 同 `echo v > 文件`，只是不新建：已经没了的网卡不该凭空多出文件
 fn write(root: &Path, key: &str, v: &str) -> io::Result<()> {
+    #[cfg(test)]
+    let old = read(root, key).ok();
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(root.join("net").join(key))?;
-    f.write_all(format!("{v}\n").as_bytes())
+    f.write_all(format!("{v}\n").as_bytes())?;
+    // 假的 `/proc/sys` 是普通文件，内核的连带改动要自己做
+    #[cfg(test)]
+    testing::cascade(root, &format!("net/{key}"), old.as_deref(), v);
+    Ok(())
 }
 
 /// 记下的键只认这几种：记录在 root 的目录里，多防一层，写回时不会写到别处
@@ -222,13 +229,20 @@ fn prefs(sys: &Sys, fam: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// 我们的优先级上还有规则。查不了就当有：宁可把原值当成“没在转发”
-fn ours_left(sys: &Sys) -> bool {
-    families(&sys.root).iter().any(|fam| {
-        prefs(sys, fam).map_or(true, |have| {
-            have.iter().any(|p| PREFS.contains(&p.as_str()))
-        })
-    })
+/// 我们的优先级上还有规则。查不了返回错误：猜“有”会把本来开着的转发记成没开，猜“没有”会把自己开的当原值
+fn ours_left(sys: &Sys) -> Result<bool, String> {
+    for fam in families(&sys.root) {
+        let have = prefs(sys, fam).map_err(|e| {
+            trf!(
+                "无法查看策略路由：{e}",
+                "Cannot list the routing rules: {e}"
+            )
+        })?;
+        if have.iter().any(|p| PREFS.contains(&p.as_str())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 打开旁路由，或换内核时再打开一次。同一次开机里已经开着同一块网卡：原值不重记（内核已经改过一些了），
@@ -243,10 +257,11 @@ pub fn set(sys: &Sys, backup: &Path, dev: &str) -> Result<(), String> {
             }
             let mut saved = snapshot(&sys.root)?;
             // 记录丢了（不该发生）而自己加的规则还在：现在开着的转发多半是自己开的，不能当原值，
-            // 不然停用时会留下一台开着转发、却不再挡的机器
-            if ours_left(sys) {
-                for k in [FORWARD, FORWARD6] {
-                    if let Some(v) = saved.get_mut(k) {
+            // 不然停用时会留下一台开着转发、却不再挡的机器。`all`、`default`、每块网卡的也算：写回一个开着的
+            // `ipv4/conf/all/forwarding`，内核会连带把 `ip_forward` 打开
+            if ours_left(sys)? {
+                for (k, v) in &mut saved {
+                    if k == FORWARD || k.ends_with("/forwarding") {
                         *v = "0".into();
                     }
                 }
@@ -355,43 +370,48 @@ pub fn ensure(sys: &Sys, backup: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 内核不接管的网卡（`tun.exclude-interface`），按现在有的网卡算。网卡名来自 `/sys/class/net`，
-/// TUN 设备有 `tun_flags`
-pub fn others(sys: &Sys, dev: &str) -> Vec<String> {
-    let Ok(dir) = std::fs::read_dir(&sys.nics) else {
-        return vec![];
-    };
-    let nics: Vec<(String, bool)> = dir
-        .flatten()
+/// 内核不接管的网卡（`tun.exclude-interface`），按现在有的网卡算。网卡名来自 `/sys/class/net`。
+/// 读不到返回错误：当成“没有别的网卡”就什么都不排除了
+pub fn others(sys: &Sys, dev: &str) -> Result<Vec<String>, String> {
+    let entries: Vec<_> = std::fs::read_dir(&sys.nics)
+        .and_then(Iterator::collect)
+        .map_err(|e| {
+            trf!(
+                "读不到网卡清单：{e}",
+                "Cannot list the network interfaces: {e}"
+            )
+        })?;
+    let nics: Vec<String> = entries
+        .into_iter()
         .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| name_ok(n))
-        .map(|n| {
-            let tun = sys.nics.join(&n).join("tun_flags").exists();
-            (n, tun)
-        })
         .collect();
-    exclude(&nics, dev)
+    Ok(exclude(&nics, dev))
 }
 
-/// 选定的网卡以外都不让内核接管，不然别的网卡那边（另一个网络、拨号的公网）的设备能把这台机器当没有密码的
+/// 选定的网卡以外都不让内核接管，不然别的网卡那边（另一个网络、VPN、拨号的公网）的设备能把这台机器当没有密码的
 /// 代理和 DNS 用。不能反过来只列选定的（`include-interface`）：本机自己的流量就绕开内核直连了。两条都在虚拟机上
 /// 实测过（`scripts/test-gateway.py --filter`）。例外，留给内核接管：
-/// - `lo`；TUN 设备：内核自己的（换内核时旧的还在），以及本机上别的 VPN 服务
-/// - 容器网桥和 veth：Docker 主机上容器的流量要经过代理
-///
-/// 拨号、WireGuard、Tailscale 通到别的网络，是 TUN 也排除
+/// - `lo`；内核自己的 TUN（`SIDE_TUN`，换内核时旧的还在）。别的 TUN/TAP 不算
+/// - 容器网桥和 veth：Docker 主机上容器的流量要经过代理。Docker 自建网络的网桥是 `br-` 加网络编号的前 12 位
+///   十六进制；`br-lan` 这类是别的网络
 // ponytail: 名字前缀是常见的几种（Docker、Podman、libvirt、CNI、flannel）；LXC 的 `lxcbr0` 之类会被排除，
 // 容器流量直连。有人用到再加前缀
-fn exclude(nics: &[(String, bool)], dev: &str) -> Vec<String> {
-    const REMOTE: [&str; 3] = ["ppp", "wg", "tailscale"];
-    const SERVED: [&str; 7] = ["docker", "br-", "veth", "virbr", "cni", "podman", "flannel"];
-    let has = |n: &str, prefixes: &[&str]| prefixes.iter().any(|p| n.starts_with(p));
-    let mut out: Vec<String> = nics
-        .iter()
-        .filter(|(n, tun)| n != dev && (has(n, &REMOTE) || !(n == "lo" || *tun || has(n, &SERVED))))
-        .map(|(n, _)| n.clone())
-        .collect();
+fn exclude(nics: &[String], dev: &str) -> Vec<String> {
+    const SERVED: [&str; 6] = ["docker", "veth", "virbr", "cni", "podman", "flannel"];
+    let docker_net = |n: &str| {
+        n.strip_prefix("br-")
+            .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let taken = |n: &str| {
+        n == dev
+            || n == "lo"
+            || n == SIDE_TUN
+            || SERVED.iter().any(|p| n.starts_with(p))
+            || docker_net(n)
+    };
+    let mut out: Vec<String> = nics.iter().filter(|n| !taken(n)).cloned().collect();
     out.sort();
     out.dedup();
     out
@@ -716,11 +736,45 @@ pub mod testing {
         }
     }
 
-    /// 同 `echo v > 文件`
+    /// 同 `echo v > 文件`，没有就新建
     pub fn put(root: &Path, key: &str, v: &str) {
         let p = root.join(key);
+        let old = std::fs::read_to_string(&p).ok();
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, format!("{v}\n")).unwrap();
+        cascade(root, key, old.as_deref().map(str::trim), v);
+    }
+
+    /// 写转发开关时内核连带改的（`devinet.c` 的 `inet_forward_change`、`addrconf.c` 的 `addrconf_fixup_forwarding`）：
+    /// - `ip_forward` 和 `ipv4/conf/all/forwarding` 是同一个变量；值变了，`default`、每块网卡的 `forwarding`
+    ///   跟着变，`all/accept_redirects` 设成相反的
+    /// - 写 `ipv6/conf/all/forwarding`，`default`、每块网卡的跟着变
+    pub fn cascade(root: &Path, key: &str, old: Option<&str>, v: &str) {
+        let (fam, changed) = match key {
+            "net/ipv4/ip_forward" | "net/ipv4/conf/all/forwarding" => {
+                ("ipv4", old.is_some_and(|o| o != v))
+            }
+            "net/ipv6/conf/all/forwarding" => ("ipv6", true),
+            _ => return,
+        };
+        if !changed {
+            return;
+        }
+        // 只改已经有的文件，也不再往下连带
+        let set = |p: PathBuf, v: &str| {
+            if p.is_file() {
+                std::fs::write(p, format!("{v}\n")).unwrap();
+            }
+        };
+        let conf = root.join("net").join(fam).join("conf");
+        for e in std::fs::read_dir(&conf).into_iter().flatten().flatten() {
+            set(e.path().join("forwarding"), v);
+        }
+        if fam == "ipv4" {
+            set(root.join("net/ipv4/ip_forward"), v);
+            let redirects = if v == "0" { "1" } else { "0" };
+            set(conf.join("all/accept_redirects"), redirects);
+        }
     }
 
     pub fn get(root: &Path, key: &str) -> String {
@@ -912,14 +966,21 @@ mod tests {
     /// 记录丢了、自己加的规则还在：现在的 `ip_forward` 多半是自己开的，不能当原值，按没在转发算
     #[test]
     fn lost_record_with_our_rules_counts_as_not_forwarding() {
-        let (_d, root, f, backup) = fake(&["eth0"], true);
+        let (_d, root, f, backup) = fake(&["eth0", "wlan0"], true);
         set(&f.sys(), &backup, "eth0").unwrap();
         like_singbox(&root);
         std::fs::remove_file(&backup).unwrap();
         set(&f.sys(), &backup, "eth0").unwrap();
         restore(&f.sys(), &backup).unwrap();
+        // `all`、`default`、每块网卡的也都得记成关着：还原时照原样写回任何一个开着的 `all/forwarding`，
+        // 内核会连带把 `ip_forward` 重新打开，而这时记录和阻断规则都要删了
         assert_eq!(get(&root, "net/ipv4/ip_forward"), "0");
-        assert_eq!(get(&root, "net/ipv6/conf/all/forwarding"), "0");
+        let on: Vec<_> = tree(&root)
+            .into_iter()
+            .filter(|(k, v)| k.ends_with("/forwarding") && v.trim() != "0")
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(on, Vec::<String>::new());
         assert!(f.rules().is_empty());
 
         // 没有自己的规则：现在的值就是原值（Docker 主机本来就开着转发）
@@ -928,6 +989,26 @@ mod tests {
         set(&f.sys(), &backup, "eth0").unwrap();
         restore(&f.sys(), &backup).unwrap();
         assert_eq!(get(&root, "net/ipv4/ip_forward"), "1");
+    }
+
+    /// 查不了现有的规则，就不知道开着的转发是不是自己开的：记录都不存就报错。当成“规则还在”继续的话，
+    /// 原值记成没在转发，本来开着转发的机器（Docker 主机）会在还原时被关掉
+    #[test]
+    fn unreadable_rules_change_nothing() {
+        for step in ["-4 rule show", "-6 rule show", "rule"] {
+            let (_d, root, f, backup) = fake(&["eth0"], true);
+            forwarding(&root);
+            let before = tree(&root);
+            *f.fail.lock().unwrap() = Some(step.into());
+            assert!(set(&f.sys(), &backup, "eth0").is_err(), "{step}");
+            assert!(!backup.exists(), "{step}");
+            assert_eq!(tree(&root), before, "{step}");
+            assert!(
+                f.log().iter().all(|l| l.contains(" rule show ")),
+                "{step}：只查过 {:?}",
+                f.log()
+            );
+        }
     }
 
     /// 别人删了阻断规则（systemd-networkd 重新配置网卡时删不是它加的）：有记录就补上；规则在就不动，
@@ -957,51 +1038,64 @@ mod tests {
         );
     }
 
-    /// 内核不接管的网卡：选定的、`lo`、TUN 设备、容器网桥和 veth 以外的都排除；拨号、WireGuard、Tailscale
-    /// 这些通到别的网络的，是 TUN 也排除
+    /// 内核不接管的网卡：选定的、`lo`、内核自己的 TUN、容器网桥和 veth 以外的都排除
     #[test]
     fn others_are_every_nic_but_the_chosen_one() {
-        let nics: Vec<(String, bool)> = [
-            ("lo", false),
-            ("eth0", false),
-            ("eth1", false),
-            ("wlan0", false),
-            ("docker0", false),
-            ("br-3f2a", false),
-            ("veth12ab", false),
-            ("virbr0", false),
-            ("cni0", false),
-            ("podman0", false),
-            ("flannel.1", false),
-            ("Meta", true),
-            ("tun0", true),
-            ("ppp0", false),
-            ("wg0", false),
-            ("wg1", true),
-            ("tailscale0", true),
+        let nics: Vec<String> = [
+            "lo",
+            "eth0",
+            "eth1",
+            "wlan0",
+            "docker0",
+            "br-3f2a9c1d8e7b",
+            "veth12ab",
+            "virbr0",
+            "cni0",
+            "podman0",
+            "flannel.1",
+            "cbxtun",
+            "br-lan",
+            "br-3f2a9c1d8e7g",
+            "br-3f2a9c1d8e7b0",
+            "Meta",
+            "tun0",
+            "tap0",
+            "ztabcdefgh",
+            "edge0",
+            "ppp0",
+            "wg0",
+            "tailscale0",
         ]
-        .map(|(n, t)| (n.to_string(), t))
+        .map(String::from)
         .into();
+        // 别的 VPN（OpenVPN、ZeroTier、n2n）建的 TUN/TAP 那边也是别的网络
         assert_eq!(
             exclude(&nics, "eth0"),
-            ["eth1", "ppp0", "tailscale0", "wg0", "wg1", "wlan0"]
+            [
+                "Meta",
+                "br-3f2a9c1d8e7b0",
+                "br-3f2a9c1d8e7g",
+                "br-lan",
+                "edge0",
+                "eth1",
+                "ppp0",
+                "tailscale0",
+                "tap0",
+                "tun0",
+                "wg0",
+                "wlan0",
+                "ztabcdefgh"
+            ]
         );
         // 选定的是哪块都不排除，哪怕名字像别的
-        assert_eq!(
-            exclude(&nics, "wg0"),
-            ["eth0", "eth1", "ppp0", "tailscale0", "wg1", "wlan0"]
-        );
-        assert_eq!(
-            exclude(&[("eth0".into(), false)], "eth0"),
-            Vec::<String>::new()
-        );
+        assert!(!exclude(&nics, "wg0").contains(&"wg0".to_string()));
+        assert_eq!(exclude(&["eth0".into()], "eth0"), Vec::<String>::new());
 
-        // 从 `/sys/class/net` 读：TUN 设备有 `tun_flags`，不是目录的（`bonding_masters`）不算
-        let (_d, root, f, _) = fake(&["eth0", "wlan0", "Meta"], true);
-        put(&nics_dir(&root), "Meta/tun_flags", "0x1002");
+        // 从 `/sys/class/net` 读：不是目录的（`bonding_masters`）不算
+        let (_d, root, f, _) = fake(&["eth0", "wlan0", "cbxtun"], true);
         put(&nics_dir(&root), "bonding_masters", "");
-        assert_eq!(others(&f.sys(), "eth0"), ["wlan0"]);
-        assert_eq!(others(&f.sys(), "wlan0"), ["eth0"]);
+        assert_eq!(others(&f.sys(), "eth0").unwrap(), ["wlan0"]);
+        assert_eq!(others(&f.sys(), "wlan0").unwrap(), ["eth0"]);
     }
 
     /// 换内核时再打开一次：原值不能被内核改过的值盖掉，规则不重复；换了网卡先还原旧的

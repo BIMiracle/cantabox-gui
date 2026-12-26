@@ -340,7 +340,7 @@ impl Server {
                 // ponytail: 起来以后新插的网卡不在排除清单里，由托盘的看护在网卡变了时重启内核（任务 17）
                 Some(Side {
                     dev: dev.into(),
-                    others: gateway::others(sys, dev),
+                    others: gateway::others(sys, dev)?,
                 })
             }
             None => None,
@@ -895,6 +895,12 @@ mod tests {
             "{:?}",
             seen.lock().unwrap()
         );
+        // 列不出网卡就算不出排除清单，不能当成“什么都不用排除”：同样什么都不动
+        std::fs::remove_dir_all(gateway::testing::nics_dir(&root)).unwrap();
+        let cfg = mihomo_cfg(free_port(), SECRET, true);
+        let e = err(start_gw(&o.socket, &cfg, free_port(), Some("eth0")));
+        assert!(e.contains("网卡清单"), "{e}");
+        assert!(seen.lock().unwrap().is_empty() && !backup.exists());
         assert_eq!(gateway::testing::tree(&root), before);
         assert!(api(port).alive(), "旧内核还在");
     }

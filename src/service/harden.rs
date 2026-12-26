@@ -916,6 +916,14 @@ proxies: []
         assert!(m("proxies: []", true).is_null());
         assert!(s("{}", true).is_null());
 
+        // 旁路由时 TUN 的名字由服务定（排除清单靠它认出内核自己的），别的时候不写
+        let named = "tun: {enable: true, device: tun7}";
+        let named_sb = r#"{"inbounds": [{"type": "tun", "interface_name": "tun7"}]}"#;
+        assert!(m(named, false).get("device").is_none());
+        assert_eq!(m(named, true)["device"], "cbxtun");
+        assert!(s(named_sb, false).get("interface_name").is_none());
+        assert_eq!(s(named_sb, true)["interface_name"], "cbxtun");
+
         // 内核只接管选定的网卡：排除清单是服务算的，配置里写的（排除、只接管哪些）都不算
         let others = serde_json::to_value(gw(true).other_nics).unwrap();
         let config = "tun: {enable: true, include-interface: [eth0], exclude-interface: [eth9]}";
