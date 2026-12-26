@@ -83,6 +83,8 @@ component SubItem inherits Escape {
                     // 图标上写不下，进行中的样子在这里说；域名太长也不能把它挤掉
                     if root.state != "": Muted { text: " · " + root.state; }
                 }
+                // 单占一行：接在上一行后面的话，窄窗口里整个列表会被撑得横向滚动
+                if !root.confirming && root.sub.skipped > 0: Muted { text: @tr("跳过 {} 条认不出的链接", root.sub.skipped); overflow: elide; }
                 if root.sub.ratio >= 0 || root.sub.usage != "": HorizontalLayout {
                     spacing: 10px;
                     alignment: start;
@@ -324,11 +326,11 @@ component AddForm inherits VerticalLayout {
             }
         }
         FormItem {
-            title: @tr("订阅地址或本地文件");
+            title: @tr("订阅地址、节点链接或本地文件");
             horizontal-stretch: 3;
             url := Input {
                 min-width: 120px;
-                label: @tr("订阅地址或本地文件");
+                label: @tr("订阅地址、节点链接或本地文件");
                 placeholder: "https://…";
                 text <=> Bridge.add-url;
                 invalid: Bridge.add-error != "";
@@ -468,7 +470,7 @@ export component SubsPage inherits VerticalLayout {
 
     if Bridge.editing.id == "" && Bridge.loaded && Bridge.subs.length == 0: Muted {
         vertical-stretch: 0;
-        text: @tr("还没有订阅。把机场给的订阅地址粘贴到上面，或选一个本地配置文件，再点“添加”");
+        text: @tr("还没有订阅。把机场给的订阅地址或节点链接粘贴到上面，或选一个本地配置文件，再点“添加”");
         font-size: 13px;
         wrap: word-wrap;
     }

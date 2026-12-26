@@ -215,6 +215,11 @@ mod tests {
             "http://secret.example",
             "",
             &long,
+            // 节点链接能手动粘贴，网页发来的不行：不能直接往里塞节点
+            "clash://install-config?url=ss://secret@a.example:1",
+            "clash://install-config?url=naive%2Bhttps%3A%2F%2Fsecret%40a.example",
+            "cantabox://install-config?url=vmess%3A%2F%2Fsecret",
+            "sing-box://import-remote-profile?url=trojan%3A%2F%2Fsecret%40a.example%3A1",
         ] {
             let e = parse(link).unwrap_err();
             assert!(!e.is_empty() && !e.contains("secret"), "{link}: {e}");

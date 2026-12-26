@@ -127,6 +127,7 @@ impl Backup {
                     "used",
                     "total",
                     "expire",
+                    "links",
                 ],
             );
             if crate::subscription::is_http(&sub.meta.url) {
@@ -625,6 +626,33 @@ mod tests {
         }
     }
 
+    /// 节点链接转来的订阅：恢复后还得知道它是，不然 naive、snell 不会拆给 sing-box
+    #[test]
+    fn link_subscriptions_stay_so_after_a_restore() {
+        let (_a, from) = filled();
+        let mut m = sub("a1");
+        m.links = Some(2);
+        from.save_sub(&m, None).unwrap();
+        let bytes = export(&from).unwrap();
+        let links = |doc: &[u8]| {
+            let (_d, to) = store();
+            write(&to, &parse(doc).unwrap()).unwrap();
+            to.list_subs()
+                .into_iter()
+                .map(|m| (m.id, m.links))
+                .collect::<Vec<_>>()
+        };
+        let want = |a| [("a1".to_string(), a), ("b2".to_string(), None)];
+        assert_eq!(links(&bytes), want(Some(2)));
+        // 以前的备份没有这个键
+        let mut old: Value = serde_json::from_slice(&bytes).unwrap();
+        old["cantabox_backup"] = json!(3);
+        for sub in old["subs"].as_array_mut().unwrap() {
+            sub["meta"].as_object_mut().unwrap().remove("links");
+        }
+        assert_eq!(links(&serde_json::to_vec(&old).unwrap()), want(None));
+    }
+
     /// 定时备份靠它判断要不要存。订阅每次自动更新都会改一堆东西，算进去的话 10 份很快全是一样的
     #[test]
     fn fingerprint_ignores_what_updates_change() {
@@ -657,6 +685,7 @@ mod tests {
             ("/subs/0/meta/used", json!(9), true),
             ("/subs/0/meta/total", json!(9), true),
             ("/subs/0/meta/expire", json!(9), true),
+            ("/subs/0/meta/links", json!(9), true),
             // 机场常把剩余流量写成一个节点：能重新拉的正文不算
             ("/subs/0/body", json!("x"), true),
             ("/subs/1/body", json!("x"), true),

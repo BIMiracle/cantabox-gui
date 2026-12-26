@@ -61,7 +61,12 @@
 | sing-box | sing-box 配置 | sing-box |
 | CantaBox | Clash 配置的超集，可以多写 naive、带 `userkey` 的 snell 节点（[格式说明](docs/subscription-format.md)） | mihomo，需要时加 sing-box 中转 |
 
-订阅地址和本地配置文件都能导入。
+订阅地址、节点链接和本地配置文件都能导入。节点链接可以直接粘贴一条，也可以是订阅地址或本地文件给出的链接列表（明文或 base64）：
+
+- 认得 `ss`、`ssr`、`vmess`、`vless`、`trojan`、`hysteria`、`hysteria2`（`hy2`）、`tuic`、`anytls`、`socks`、`naive`、`snell`。认不出的跳过，订阅页写着跳过了几条；一份最多 1 万个节点。
+- 类型选 mihomo 或 CantaBox，拿到链接列表后两者处理一样：naive 和 snell v4–v6 节点自动交给 sing-box。sing-box 类型读不了节点链接。
+- 链接里没有分流规则，这里配上一套：局域网和大陆直连，其余走代理。
+- 网页上点开的导入链接（`clash://` 等）只能导入订阅地址，不能直接塞节点链接。
 
 ## 安装
 

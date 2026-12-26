@@ -13,8 +13,6 @@ mod engine;
 mod hotkey;
 mod ipc;
 mod kernel;
-// 还没接进订阅（任务 9）；接上后这条预期落空，编译器会提醒删掉
-#[cfg_attr(not(test), expect(dead_code))]
 mod links;
 mod platform;
 mod portable;

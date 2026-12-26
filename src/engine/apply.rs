@@ -165,8 +165,8 @@ impl Engine {
         let (scand, sgood) = (sdir.join("candidate.json"), sdir.join("good.json"));
         let build = |rp: &RelayParams| -> Result<(String, Option<config::relay::Relay>), String> {
             match sub.kind.as_str() {
-                "mihomo" => Ok((config::build(&body, &s, &params)?, None)),
-                "cantabox" => {
+                "mihomo" if !sub.superset() => Ok((config::build(&body, &s, &params)?, None)),
+                _ if sub.superset() => {
                     let b = config::build_cantabox(&body, &s, &params, rp)?;
                     Ok((b.mihomo, b.relay))
                 }
@@ -421,9 +421,10 @@ mod tests {
         // 转出来的规则要读地理数据，缺了内核会联网去下
         use crate::update::geo::testing::{files, install};
         install(&t.store.mihomo_dir(), &files("a.example"));
+        // 类型是 mihomo 也一样拆：链接订阅按超集格式处理
         let links = "naive+https://u:p@127.0.0.1:1#n\nsnell://0123456789abcdef@127.0.0.1:1#s";
-        let (url, _) = serve(&crate::links::convert(links).unwrap().yaml);
-        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (url, _) = serve(links);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         let st = t.eng.status();
         assert!(st.running, "{:?}", st.error);
         assert_eq!(st.compat.as_deref(), Some("naive ×1、snell ×1"));

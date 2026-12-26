@@ -82,8 +82,8 @@ impl Engine {
                 })
             });
             let scripts = scripts.collect::<Result<Vec<_>, (Part, String)>>()?;
-            let cantabox = sub.kind == "cantabox";
-            config::customize(&body, global.as_deref(), own.as_deref(), &scripts, cantabox)
+            let superset = sub.superset();
+            config::customize(&body, global.as_deref(), own.as_deref(), &scripts, superset)
         });
         r.map_err(|(part, e)| {
             let (slot, e) = match part {

@@ -149,8 +149,8 @@ msgstr "Direct"
 msgid "还没有订阅"
 msgstr "No subscriptions yet"
 
-msgid "添加一个订阅地址或本地配置文件，内核随即启动。"
-msgstr "Add a subscription address or a local config file and the core starts."
+msgid "添加订阅地址、节点链接或本地配置文件，内核随即启动。"
+msgstr "Add a subscription address, node links or a local config file and the core starts."
 
 msgid "添加订阅"
 msgstr "Add subscription"
@@ -395,11 +395,14 @@ msgstr "Name"
 msgid "订阅名称"
 msgstr "Subscription name"
 
-msgid "订阅地址或本地文件（留空不改）"
-msgstr "Address or local file (empty keeps it)"
+msgid "订阅地址、节点链接或本地文件（留空不改）"
+msgstr "Address, node link or local file (empty keeps it)"
 
-msgid "订阅地址或本地文件"
-msgstr "Address or local file"
+msgid "订阅地址、节点链接或本地文件"
+msgstr "Address, node link or local file"
+
+msgid "跳过 {} 条认不出的链接"
+msgstr "Unrecognized links skipped: {}"
 
 msgid "现为：{}"
 msgstr "Now: {}"
@@ -948,8 +951,8 @@ msgstr "Update it"
 msgid "去选一份"
 msgstr "Choose one"
 
-msgid "还没有订阅。把机场给的订阅地址粘贴到上面，或选一个本地配置文件，再点“添加”"
-msgstr "No subscriptions yet. Paste the address from your provider above, or choose a local config file, then click “Add”"
+msgid "还没有订阅。把机场给的订阅地址或节点链接粘贴到上面，或选一个本地配置文件，再点“添加”"
+msgstr "No subscriptions yet. Paste the address or node link from your provider above, or choose a local config file, then click “Add”"
 
 msgid "全局模式现在走直连"
 msgstr "Global mode is going direct"

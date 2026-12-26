@@ -12,6 +12,8 @@ pub struct Converted {
     pub yaml: String,
     /// 认不出、没转的有几条
     pub skipped: u32,
+    /// 只有一个节点时它的名称：粘贴单条链接时当订阅名
+    pub only: Option<String>,
 }
 
 /// 一份最多这么多个节点：订阅是外来的，不设上限的话内存、界面、自动测速都撑不住
@@ -19,7 +21,7 @@ pub struct Converted {
 const MAX_NODES: usize = 10_000;
 
 /// 认得的协议。`http(s)` 不在里面：单独一个网址是订阅地址
-const SCHEMES: [&str; 17] = [
+pub(crate) const SCHEMES: [&str; 17] = [
     "ss",
     "ssr",
     "vmess",
@@ -91,7 +93,7 @@ pub fn convert(text: &str) -> Result<Converted, String> {
     ]
     .map(|name| (name.to_string(), 2))
     .into();
-    for line in text.lines().map(str::trim) {
+    for line in text.lines().flat_map(pieces) {
         let Some((hint, mut node)) = scheme(line).and_then(|(s, rest)| parse(s, rest)) else {
             // `STATUS=…` 这类说明行不算
             skipped += u32::from(line.contains("://"));
@@ -117,6 +119,10 @@ pub fn convert(text: &str) -> Result<Converted, String> {
         // 要跳过坏节点，就按报错里的序号去掉再试
         nodes.push(Value::from(node));
     }
+    let only = match names.as_slice() {
+        [one] => one.as_str().map(String::from),
+        _ => None,
+    };
     if nodes.is_empty() {
         return Err(tr!(
             "里面没有认得的节点链接",
@@ -160,7 +166,29 @@ pub fn convert(text: &str) -> Result<Converted, String> {
     Ok(Converted {
         yaml: serde_yaml_ng::to_string(&config).map_err(|e| e.to_string())?,
         skipped,
+        only,
     })
+}
+
+/// 输入框把粘贴的换行换成空格，几条链接会挤在一行。整行当一条的话，后面那条（带着口令）会进前一个
+/// 节点的名称：空白后面又是一条链接的，从那里断开。认不得的协议也断；网址不断，节点名里常有官网地址
+fn pieces(line: &str) -> impl Iterator<Item = &str> {
+    let starts_link = |word: &str| {
+        word.split_once("://").is_some_and(|(s, _)| {
+            let scheme = |b: u8| b.is_ascii_alphanumeric() || b"+.-".contains(&b);
+            let web = s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https");
+            !s.is_empty() && s.bytes().all(scheme) && !web
+        })
+    };
+    let (mut cuts, mut at) = (vec![0], 0);
+    for word in line.split_inclusive(char::is_whitespace) {
+        if at > 0 && starts_link(word) {
+            cuts.push(at);
+        }
+        at += word.len();
+    }
+    cuts.push(line.len());
+    (1..cuts.len()).map(move |i| line[cuts[i - 1]..cuts[i]].trim())
 }
 
 /// `name` 没人用就是它，有就在后面加编号。`taken`：用掉的名字 → 它再重名时从几号试起。
@@ -1059,6 +1087,30 @@ mod tests {
                 (yaml(&want), 0)
             );
         }
+    }
+
+    /// 输入框把粘贴的换行换成空格。整行当一条的话，后面那条（带着口令）会进第一个节点的名称
+    #[test]
+    fn links_pasted_on_one_line() {
+        let one = |name: &str| format!("ss://{}@a.example:8388#{name}", b64(b"aes-128-gcm:pw"));
+        let line = format!(
+            "{}  {}\tmierus://u:pw@a.example",
+            one("香港 01"),
+            one("官网 https://a.example")
+        );
+        let c = convert(&text(&line).unwrap()).unwrap();
+        let v = yaml(&c.yaml);
+        let names: Vec<_> = v["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        // 节点名里的官网地址不是又一条链接
+        assert_eq!(names, ["香港 01", "官网 https://a.example"]);
+        assert_eq!((c.skipped, c.only), (1, None));
+        let c = convert(&one("香港 01")).unwrap();
+        assert_eq!(c.only.as_deref(), Some("香港 01"));
     }
 
     #[test]

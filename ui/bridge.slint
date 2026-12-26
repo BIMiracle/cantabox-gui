@@ -19,6 +19,8 @@ export struct SubRow {
     error: string,
     /// 正在更新
     busy: bool,
+    /// 节点链接订阅里认不出、跳过了几条
+    skipped: int,
     /// 编辑页用：User-Agent、用户填的更新间隔（空 = 跟随）、订阅下发的间隔
     ua: string,
     interval: string,

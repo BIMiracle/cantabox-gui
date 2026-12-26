@@ -162,6 +162,7 @@ fn load(l: &Link) -> Result<Snapshot, String> {
             bar: usage.bar,
             error: m.error.as_deref().map(headline).unwrap_or_default().into(),
             busy: false,
+            skipped: i32::try_from(m.links.unwrap_or(0)).unwrap_or(i32::MAX),
             ua: m.ua.unwrap_or_default().into(),
             interval: m
                 .interval_set

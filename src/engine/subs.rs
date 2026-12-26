@@ -4,6 +4,7 @@ use super::{Engine, Inner, now, said};
 use crate::deeplink::Import;
 use crate::i18n::localize;
 use crate::kernel::Flavor;
+use crate::links;
 use crate::store::{SubMeta, random_hex};
 use crate::subscription;
 use crate::ui::model::usage;
@@ -70,6 +71,19 @@ fn check_body(kind: &str, body: &str) -> Result<(), String> {
         "singbox" => subscription::check_singbox(body),
         _ => subscription::check_clash(body),
     }
+}
+
+/// 拉来的正文能不能用；是节点链接就转成配置。返回要存的正文和 `SubMeta.links`
+fn accept(kind: &str, body: String) -> Result<(String, Option<u32>), String> {
+    // sing-box 订阅不转：转出来的是 Clash 配置，让 `check_singbox` 说换类型
+    if kind != "singbox"
+        && let Some(text) = links::text(&body)
+    {
+        let c = links::convert(&text)?;
+        return Ok((c.yaml, Some(c.skipped)));
+    }
+    check_body(kind, &body)?;
+    Ok((body, None))
 }
 
 /// `name` 没人用就是它，有就在后面加编号
@@ -181,9 +195,11 @@ impl Engine {
             expire: None,
             selected: Default::default(),
             rules_off: vec![],
+            links: None,
         };
         let f = subscription::fetch(&m.url, &self.ua(&m), self.proxy_port())?;
-        check_body(&m.kind, &f.body)?;
+        let (body, links) = accept(&m.kind, f.body)?;
+        m.links = links;
         let typed = typed && !m.name.is_empty();
         if m.name.is_empty() {
             m.name = f
@@ -204,7 +220,7 @@ impl Engine {
             m.name = unused_name(&m.name, &taken);
         }
         self.store
-            .save_sub(&m, Some(&f.body))
+            .save_sub(&m, Some(&body))
             .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"))?;
         Ok(Added::New(m.id))
     }
@@ -312,7 +328,7 @@ impl Engine {
             .find_sub(id)
             .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
         let f = subscription::fetch(&old.url, &self.ua(&old), self.proxy_port())?;
-        check_body(&old.kind, &f.body)?;
+        let (body, links) = accept(&old.kind, f.body)?;
         let mut g = self.g();
         // 拉取期间可能被改过或删掉：以现在的为准
         let cur = self
@@ -329,12 +345,13 @@ impl Engine {
         m.updated_at = now();
         m.interval_h = f.interval_h.unwrap_or(m.interval_h);
         m.error = None;
+        m.links = links;
         (m.used, m.total, m.expire) = (
             f.used.or(m.used),
             f.total.or(m.total),
             f.expire.or(m.expire),
         );
-        self.save_and_apply(&mut g, &cur, &m, &f.body)
+        self.save_and_apply(&mut g, &cur, &m, &body)
     }
 
     /// 存下新的元数据和正文；是当前订阅就应用，内核不接受则换回原来的
@@ -392,7 +409,7 @@ impl Engine {
                 .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"));
         }
         let f = subscription::fetch(&wanted.url, &self.ua(&wanted), self.proxy_port())?;
-        check_body(&wanted.kind, &f.body)?;
+        let (body, links) = accept(&wanted.kind, f.body)?;
         let mut g = self.g();
         // 节点选择等以现在的为准
         let cur = self
@@ -405,8 +422,9 @@ impl Engine {
         m.error = None;
         // 换了来源，下发值和用量重新算
         m.interval_h = f.interval_h.unwrap_or(24);
+        m.links = links;
         (m.used, m.total, m.expire) = (f.used, f.total, f.expire);
-        self.save_and_apply(&mut g, &cur, &m, &f.body)
+        self.save_and_apply(&mut g, &cur, &m, &body)
     }
 
     pub fn activate(&self, id: &str) -> Result<(), String> {
@@ -596,6 +614,94 @@ mod tests {
         ] {
             assert_eq!(due(&sub, now), want, "{sub:?}");
         }
+    }
+
+    /// 节点链接（拉来的列表、直接粘贴的、本地文件里的）转成 Clash 配置存下，订阅类型不变
+    #[test]
+    fn link_lists_and_single_links() {
+        let Some(t) = t() else { return };
+        // 转出来的规则要读地理数据，缺了内核会联网去下
+        use crate::update::geo::testing::{files, install};
+        install(&t.store.mihomo_dir(), &files("a.example"));
+        let node = |name: &str| format!("trojan://SECRET@a.example:443#{name}");
+        let b64 = |s: String| crate::platform::windows::b64(s.as_bytes());
+        let meta = |id: &str| t.eng.find_sub(id).unwrap();
+        let group = |id: &str| {
+            let body = t.store.read_body(id).unwrap();
+            let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body).unwrap();
+            let names = v["proxy-groups"][0]["proxies"].as_sequence().unwrap();
+            assert_eq!(v["proxy-groups"][0]["name"], "PROXY");
+            names
+                .iter()
+                .map(|n| n.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let list = format!("{}\nmierus://u:p@a.example\n", node("a"));
+        let (url, body) = serve(&b64(list.clone()));
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let m = meta(&id);
+        assert_eq!((m.kind.as_str(), m.links), ("mihomo", Some(1)));
+        assert_eq!(group(&id), ["AUTO", "a"]);
+        assert!(t.eng.status().running, "{:?}", t.eng.status().error);
+        *body.lock().unwrap() = b64(format!("{list}{}\n", node("b")));
+        t.eng.update_sub(&id).unwrap();
+        assert_eq!(group(&id), ["AUTO", "a", "b"]);
+        // 同一个地址后来改回给 Clash 配置：原样存
+        *body.lock().unwrap() = GOOD.into();
+        t.eng.update_sub(&id).unwrap();
+        assert_eq!(meta(&id).links, None);
+        assert_eq!(t.store.read_body(&id).unwrap(), GOOD);
+
+        // 直接粘贴一条
+        let link = node("%E9%A6%99%E6%B8%AF");
+        let pasted = t.eng.add_sub("", &link, "mihomo", None).unwrap().id();
+        let m = meta(&pasted);
+        assert_eq!(
+            (m.name.as_str(), m.interval_h, m.links),
+            ("香港", 0, Some(0))
+        );
+        assert_eq!(crate::subscription::host_of(&m.url), "粘贴的链接");
+        assert_eq!(group(&pasted), ["AUTO", "香港"]);
+        let again = t.eng.add_sub("", &format!(" {link}\n"), "mihomo", None);
+        assert_eq!(
+            again.unwrap(),
+            Added::Exists {
+                id: pasted.clone(),
+                name: "香港".into()
+            }
+        );
+        // 编辑时换成另一条
+        let edit = SubEdit {
+            name: "y".into(),
+            url: Some(node("c")),
+            kind: "mihomo".into(),
+            ua: None,
+            interval: None,
+        };
+        t.eng.edit_sub(&pasted, edit).unwrap();
+        assert_eq!(group(&pasted), ["AUTO", "c"]);
+
+        // 本地文件里的链接列表
+        let file = t.store.dir().join("links.txt");
+        std::fs::write(&file, &list).unwrap();
+        let path = file.to_str().unwrap();
+        let local = t.eng.add_sub("", path, "cantabox", None).unwrap().id();
+        assert_eq!(meta(&local).links, Some(1));
+        assert_eq!(group(&local), ["AUTO", "a"]);
+
+        // sing-box 订阅读不了链接，要说换成什么；一条能用的都没有的不存
+        let saved = t.eng.subs().len();
+        let (url, _) = serve(&b64(list));
+        for (address, kind, want) in [
+            (url.as_str(), "singbox", "mihomo"),
+            (link.as_str(), "singbox", "mihomo"),
+            ("trojan://SECRET", "mihomo", "没有认得的节点链接"),
+        ] {
+            let e = t.eng.add_sub("", address, kind, None).unwrap_err();
+            assert!(e.contains(want) && !e.contains("SECRET"), "{kind}: {e}");
+        }
+        assert_eq!(t.eng.subs().len(), saved);
     }
 
     #[test]

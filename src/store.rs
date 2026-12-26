@@ -245,6 +245,17 @@ pub struct SubMeta {
     /// 规则页关掉的规则，sing-box 订阅用不上
     #[serde(default)]
     pub rules_off: Vec<RuleOff>,
+    /// 正文是节点链接转来的，数字是认不出、跳过了几条
+    #[serde(default)]
+    pub links: Option<u32>,
+}
+
+impl SubMeta {
+    /// 正文按 CantaBox 格式读：naive、snell 要拆给 sing-box。链接订阅的类型不跟着改，
+    /// 类型还决定 User-Agent，改了的话下次更新面板可能给出别的东西
+    pub fn superset(&self) -> bool {
+        self.kind == "cantabox" || self.links.is_some()
+    }
 }
 
 /// 停用的一条规则
