@@ -262,6 +262,13 @@ fn show_speed(t: &crate::TrayApp, speed: Option<(u64, u64)>) {
     }
 }
 
+/// 后台出的事发系统通知。哪个线程来取都行，取走就没了
+fn tell(e: &Engine) {
+    for (title, body) in e.take_alerts() {
+        crate::platform::notify(&title, &body);
+    }
+}
+
 /// 在后台线程里取状态，再回到 UI 线程刷新菜单。菜单回调在 UI 线程，不能阻塞。
 fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
     let (e, w) = (engine.clone(), tray.clone());
@@ -443,6 +450,8 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
                     std::thread::sleep(std::time::Duration::from_secs(10));
                     e2.auto_test();
                     e2.update_due();
+                    e2.usage_due();
+                    tell(&e2);
                 }
             });
             // 杂事也单独一个：传备份、查更新等网络时，不耽误订阅更新
@@ -473,6 +482,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 e.tick();
+                tell(&e);
             }
         });
     }

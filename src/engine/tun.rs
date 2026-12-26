@@ -1,7 +1,22 @@
 //! 开关 TUN，装、卸、更新服务。授权框可能一直开着，都在引擎锁外等。
 use super::Engine;
 use crate::service::{self, Req, ServiceState};
-use std::sync::MutexGuard;
+use std::sync::{MutexGuard, TryLockError};
+
+/// 正在开关 TUN、装卸服务、换内核。要在拿引擎锁之前拿，放开引擎锁之后放
+pub(super) struct Toggling<'a> {
+    eng: &'a Engine,
+    _one: MutexGuard<'a, ()>,
+}
+
+impl Drop for Toggling<'_> {
+    /// 到这时内核没了的，是跟着旧服务停的，不管那次操作成没成：别让看护当成意外退出来报
+    fn drop(&mut self) {
+        let mut g = self.eng.g();
+        Engine::running(&mut g);
+        g.crashed = false;
+    }
+}
 
 impl Engine {
     /// 用户触发的开关在动内核之前就失败（取消授权、装不上、服务属于别人）：这些路径不经 `apply_locked`，
@@ -12,16 +27,22 @@ impl Engine {
         e
     }
 
-    pub(super) fn toggle_guard(&self) -> Result<MutexGuard<'_, ()>, String> {
-        match self.toggling.try_lock() {
-            Ok(t) => Ok(t),
-            Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => Err(tr!(
-                "正在处理上一次 TUN 操作或内核更新",
-                "A TUN operation or a core update is still running"
-            )
-            .into()),
-        }
+    pub(super) fn toggle_guard(&self) -> Result<Toggling<'_>, String> {
+        let one = match self.toggling.try_lock() {
+            Ok(one) => one,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(tr!(
+                    "正在处理上一次 TUN 操作或内核更新",
+                    "A TUN operation or a core update is still running"
+                )
+                .into());
+            }
+        };
+        Ok(Toggling {
+            eng: self,
+            _one: one,
+        })
     }
 
     /// 用户开关 TUN（3a 设计 §4.3、§4.5）。开时服务不可用就先装：授权框可能一直开着，所以在引擎锁外装。

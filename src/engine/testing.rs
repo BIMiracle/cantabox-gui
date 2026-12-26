@@ -225,6 +225,12 @@ pub(super) fn rules_of(e: &Engine) -> Vec<String> {
     rules
 }
 
+/// 取走要发的通知，标题和正文拼成一句
+pub(super) fn told(e: &Engine) -> Vec<String> {
+    let alerts = e.take_alerts().into_iter();
+    alerts.map(|(t, b)| format!("{t}：{b}")).collect()
+}
+
 pub(super) fn mihomo_pid(e: &Engine) -> u32 {
     e.inner.lock().unwrap().kernel.as_ref().unwrap().pid()
 }

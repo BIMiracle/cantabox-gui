@@ -23,6 +23,7 @@ use crate::i18n::localize;
 use crate::kernel::{self, Fault, Flavor, Kernel};
 use crate::platform::sysproxy;
 use crate::store::{Settings, Store, SubMeta};
+use crate::subscription::hide_urls;
 use crate::update::{Watch, upgrade};
 use chores::Chores;
 use custom::Custom;
@@ -30,7 +31,7 @@ use host::host;
 use rules::Undo;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subs::ImportSlot;
@@ -70,6 +71,8 @@ struct Inner {
     /// 上次应用时读到的覆写和脚本；`poll_custom` 发现不一样才重新应用
     custom_seen: Custom,
     params: Option<RunParams>,
+    /// 内核自己退出了，看护还没管过。谁先发现的不一定：画菜单、窗口取状态都会看
+    crashed: bool,
     error: Option<Fault>,
     /// `start` 跑过了。没跑过时 run.json 还是上次的，没人看过
     started: bool,
@@ -134,6 +137,8 @@ pub struct Engine {
     /// 等用户确认的链接，只留最后一个。单独一把锁：UI 线程写它，不能去等引擎锁
     import: Mutex<ImportSlot>,
     chores: Mutex<ChoreState>,
+    /// 后台出的事（标题、正文），等托盘取走发通知。单独一把锁，拿着它时不拿别的：拿着引擎锁时也能放进来
+    alerts: Mutex<Vec<(String, String)>>,
     /// 我们把系统代理设到了哪个端口，None = 没设（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）。
     /// 关的时候要按它关：设置里的混合端口可能已经改了。单独一把锁，在引擎锁之后拿：
     /// 退出时不能等引擎锁（见 `shutdown`）。改系统代理、写 run.json 时一直拿着，两边才不会错开
@@ -182,6 +187,7 @@ impl Engine {
             sub_override_error: None,
             custom_seen: Custom::default(),
             params: None,
+            crashed: false,
             error: None,
             started: false,
             watch: Default::default(),
@@ -214,6 +220,7 @@ impl Engine {
             hotkey_errors: Mutex::default(),
             import: Mutex::default(),
             chores: Mutex::new(chores),
+            alerts: Mutex::default(),
             sysproxy_port: Mutex::default(),
             quitting: AtomicBool::new(false),
             inner: Mutex::new(inner),
@@ -262,6 +269,37 @@ impl Engine {
         }
     }
 
+    /// 只给后台自己发生的事用，用户点的操作各有各的结果。地址等同密码，锁屏上也看得到通知：网址只留域名
+    fn alert(&self, title: &str, body: &str) {
+        if self.quitting.load(Relaxed) {
+            return; // 正在退出，手上的活没做成是因为这个
+        }
+        let alert = (hide_urls(title), hide_urls(body));
+        self.alerts().push(alert);
+    }
+
+    pub fn take_alerts(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.alerts())
+    }
+
+    fn alerts(&self) -> MutexGuard<'_, Vec<(String, String)>> {
+        self.alerts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 记下这件事现在有多重，0 = 没事了。比说过的重才返回 true
+    fn got_worse(&self, key: String, level: i32) -> bool {
+        let mut c = self.chores();
+        let was = c.saved.told.get(&key).copied().unwrap_or(0);
+        if level != was {
+            match level {
+                0 => c.saved.told.remove(&key),
+                _ => c.saved.told.insert(key, level),
+            };
+            self.save_chores(&c);
+        }
+        level > was
+    }
+
     fn find_sub(&self, id: &str) -> Option<SubMeta> {
         self.store.list_subs().into_iter().find(|m| m.id == id)
     }
@@ -272,6 +310,7 @@ impl Engine {
             && let Some(mut k) = g.kernel.take()
         {
             k.stop();
+            g.crashed = true; // 我们停的都先从 `g.kernel` 里拿走，走不到这里
         }
         g.kernel.is_some()
     }

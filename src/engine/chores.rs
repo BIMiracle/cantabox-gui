@@ -1,4 +1,5 @@
-//! 托盘定时做的杂事（定时备份、自动检查更新）上次做到哪了，存 `chores.json`。只管到没到点和落盘，做在引擎。
+//! 托盘定时做的杂事（定时备份、自动检查更新）上次做到哪了，后台的事说过哪些，存 `chores.json`。
+//! 只管到没到点和落盘，做在引擎。
 use crate::store::write_private;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -19,6 +20,8 @@ pub struct Chores {
     pub checked_at: u64,
     /// 查到的最新版本，按 `CantaBox`、内核名。和现在的比过才知道要不要提示
     pub found: BTreeMap<String, String>,
+    /// 发过通知的，托盘重启也不再说：`<订阅>/traffic`、`<订阅>/expire` 到了几级，`<订阅>/update` 没更新成是 1
+    pub told: BTreeMap<String, i32>,
 }
 
 const FILE: &str = "chores.json";

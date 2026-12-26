@@ -6,6 +6,7 @@ use crate::kernel::{Flavor, Kernel};
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{RunInfo, Settings, write_private};
 use std::path::Path;
+use std::sync::TryLockError;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -161,6 +162,7 @@ impl Engine {
             k.stop();
         }
         g.compat = None;
+        g.crashed = false; // 之前退出过的也不用说了：现在停是我们要的
     }
 
     pub(super) fn persist_run(&self, g: &Inner) {
@@ -443,16 +445,47 @@ impl Engine {
                 && Self::placed(&g, &s)
                 && (!slept || g.kernel.as_ref().is_some_and(|k| k.api.alive()));
             let may_retry = g.retry_apply_at.is_none_or(|t| Instant::now() >= t);
+            if healthy {
+                g.crashed = false; // 别的操作已经把它救回来了
+            }
             if !healthy && may_retry {
-                if let Some(mut k) = g.kernel.take() {
+                let quit = std::mem::take(&mut g.crashed);
+                let old = g.kernel.take();
+                // 在跑过才说。一直起不来的已经说过；启动时、用户操作时没起来的不是退出
+                let lost = quit || old.is_some();
+                if let Some(mut k) = old {
                     k.stop();
                 }
                 // ponytail: mihomo 与 sing-box 没起来时都是 60 秒重试一次；设计 §6 写“按退避重启”，要指数退避就改这里
-                let _ = self.apply_locked(&mut g);
+                let r = self.apply_locked(&mut g);
+                if lost {
+                    self.tell_restart(&mut g, quit, r);
+                }
             } else if healthy && may_retry && g.relay.as_mut().is_some_and(|r| r.exited()) {
                 // 只有中转挂了：走重载路径（新 sing-box → 重载 mihomo → 停旧），mihomo 进程不重启
                 let _ = self.apply_locked(&mut g);
             }
+        }
+    }
+
+    /// 看护重起过在跑的内核，告诉用户。`quit`：它是自己退出的，不是看护停掉的。
+    /// 不说死其间的流量去了哪：开着 TUN 时直接连出去，只开系统代理时多半是连不上
+    /// ponytail: 起来又退出、反复这样的，每次都说（最密 10 秒一次）；真有人嫌吵再隔一段时间说一次
+    fn tell_restart(&self, g: &mut Inner, quit: bool, r: Result<(), String>) {
+        // 正在装卸服务、换内核：内核是跟着停的，结果由那边说。拿不到才算，不等
+        if matches!(self.toggling.try_lock(), Err(TryLockError::WouldBlock)) {
+            return;
+        }
+        match (Self::running(g), r) {
+            (true, _) if quit => self.alert(
+                tr!("内核意外退出", "The core quit unexpectedly"),
+                tr!(
+                    "已重新启动。中断期间的流量可能没有经过代理",
+                    "It has been restarted. Traffic in the meantime may not have gone through the proxy"
+                ),
+            ),
+            (false, Err(e)) => self.alert(tr!("内核未运行", "The core is not running"), &e),
+            _ => {}
         }
     }
 
@@ -496,12 +529,13 @@ mod tests {
     #[cfg(unix)]
     use crate::engine::ServiceCfg;
     use crate::engine::testing::{
-        Down, GOOD, SB, SUPERSET, engine_on, engine_with_sb, idle, main_of, mihomo_pid, port_open,
-        relay_creds, relay_pid, serve, socks_auth, t, t2, test_singbox, tun_setting,
+        Down, GOOD, SB, SUPERSET, T, engine_on, engine_with_sb, idle, main_of, mihomo_pid,
+        port_open, relay_creds, relay_pid, serve, socks_auth, t, t2, test_singbox, told,
+        tun_setting,
     };
     #[cfg(unix)]
     use crate::engine::testing::{
-        GOOD_BA, bare, main_in_service, now_of, svc_engine, svc_status, t_svc,
+        GOOD_BA, bare, engine_at, main_in_service, now_of, svc_engine, svc_status, t_svc,
     };
     use crate::kernel::kill9;
     #[cfg(unix)]
@@ -862,6 +896,135 @@ mod tests {
             t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid(),
             pid
         );
+    }
+
+    /// 内核自己退出，起回来了说一次；起不来说一次为什么，之后一直起不来不再说
+    #[test]
+    fn a_crashed_core_is_told() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let once = |want: &str| {
+            let got = told(&t.eng);
+            assert!(got.len() == 1 && got[0].contains(want), "{got:?}");
+        };
+        let retry = || {
+            t.eng.g().retry_apply_at = None;
+            t.eng.tick();
+        };
+        retry();
+        assert_eq!(told(&t.eng), [""; 0]);
+
+        // 画菜单时先看到的，也要说
+        kill9(mihomo_pid(&t.eng));
+        assert!(!t.eng.status().running);
+        t.eng.tick();
+        once("已重新启动");
+        retry();
+        assert_eq!(told(&t.eng), [""; 0]);
+
+        t.eng.set_path(Flavor::Mihomo, Ok("/nonexistent".into()));
+        kill9(mihomo_pid(&t.eng));
+        t.eng.tick();
+        once("内核未运行：无法运行 mihomo");
+        retry();
+        retry();
+        assert_eq!(told(&t.eng), [""; 0], "一直起不来");
+
+        t.eng.set_path(Flavor::Mihomo, Ok(t.bin.clone()));
+        retry();
+        assert!(t.eng.status().running);
+        assert_eq!(told(&t.eng), [""; 0]);
+        kill9(mihomo_pid(&t.eng));
+        t.eng.tick();
+        once("已重新启动");
+    }
+
+    /// 没有东西可跑、启动时就没起来过，都不是退出了
+    #[test]
+    fn a_core_that_never_ran_is_not_told() {
+        for active in [None, Some("a".to_string())] {
+            let (_d, store, eng) = idle();
+            let sub = r#"{"id":"a","name":"x","url":"u"}"#;
+            let sub = serde_json::from_str(sub).unwrap();
+            store.save_sub(&sub, Some(GOOD)).unwrap();
+            let settings = Settings {
+                active,
+                ..Default::default()
+            };
+            store.save_settings(&settings).unwrap();
+            eng.tick();
+            let _ = eng.start();
+            eng.g().retry_apply_at = None;
+            eng.tick();
+            assert!(!eng.status().running);
+            assert_eq!(told(&eng), [""; 0], "{:?}", settings.active);
+        }
+    }
+
+    /// 用户自己的操作把它救回来了，或者已经退出、正在退出：都不再说
+    #[test]
+    fn a_crash_overtaken_by_the_user_is_not_told() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        for user in [
+            (|t, id| t.eng.activate(id).unwrap()) as fn(&T, &str),
+            |t, _| t.eng.shutdown(),
+            |t, _| t.eng.quitting.store(true, Relaxed),
+        ] {
+            kill9(mihomo_pid(&t.eng));
+            assert!(!t.eng.status().running);
+            user(&t, &id);
+            t.eng.tick();
+            assert!(t.eng.status().running);
+            assert_eq!(told(&t.eng), [""; 0]);
+            assert!(
+                !t.eng.g().crashed,
+                "留着的话，下次看护停掉它时会说成意外退出"
+            );
+        }
+    }
+
+    /// 重装服务会连里面的内核一起停掉。等授权的时候看护照样在跑，它看到了、重起了都不说；
+    /// 没装成的也一样，结果由那次操作自己说
+    #[cfg(unix)]
+    #[test]
+    fn a_core_stopped_with_the_service_is_not_told() {
+        use std::sync::{Arc, OnceLock, Weak};
+        let Some(mut t) = t_svc() else { return };
+        tun_setting(&t, true);
+        let eng: Arc<OnceLock<Weak<Engine>>> = Default::default();
+        let (weak, socket) = (eng.clone(), t.socket.clone());
+        let installed = std::sync::atomic::AtomicBool::new(false);
+        let install = move || {
+            let e = weak.get().unwrap().upgrade().unwrap();
+            kill9(svc_status(&socket).1);
+            assert!(!e.status().running);
+            e.tick();
+            kill9(svc_status(&socket).1);
+            // 第一次没装成，第二次成了
+            match installed.swap(true, Relaxed) {
+                false => Err("用户取消".into()),
+                true => Ok(()),
+            }
+        };
+        let svc = ServiceCfg {
+            install: Box::new(install),
+            ..ServiceCfg::noop(t.socket.clone())
+        };
+        let sb = Err("测试里不用 sing-box".into());
+        t.t.eng = engine_at(&t.store, &t.bin, sb, &t.calls, svc);
+        eng.set(Arc::downgrade(&t.eng)).unwrap();
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        for ok in [false, true] {
+            assert_eq!(t.eng.update_service().is_ok(), ok);
+            t.eng.g().retry_apply_at = None;
+            t.eng.tick();
+            assert!(main_in_service(&t.eng));
+            assert_eq!(told(&t.eng), [""; 0], "{ok}");
+        }
     }
 
     #[test]
