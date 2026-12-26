@@ -634,6 +634,10 @@ pub fn build_singbox(
     })?;
     let mut out = sanitize_singbox(&v)?;
 
+    // 连接页要说是哪个程序；缺省只在有进程类规则时才查。调 `route_rules` 是为了把 `route` 整理成对象
+    route_rules(&mut out);
+    out["route"]["find_process"] = true.into();
+
     // 沿用订阅里的入站 tag，让按 `inbound` 匹配的路由与 DNS 规则继续生效
     let inbounds = v.get("inbounds").and_then(J::as_array);
     let tag_of = |kinds: &[&str]| {
@@ -972,6 +976,11 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
     if !m.contains_key("unified-delay") {
         m.insert("unified-delay".into(), true.into());
     }
+    // 连接页要说是哪个程序；缺省的 `strict` 只在有进程类规则时才查
+    let mode = m.get("find-process-mode").and_then(Value::as_str);
+    if !mode.is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+        m.insert("find-process-mode".into(), "always".into());
+    }
     if s.tun {
         let t = clean_tun(
             m.get("tun")
@@ -1136,6 +1145,33 @@ mod tests {
         ] {
             let out = built(input, &Settings::default());
             assert_eq!(out["unified-delay"], want, "{input}");
+        }
+    }
+
+    /// 连接页要显示程序名：缺省的 `strict` 只在有进程类规则时才查。订阅明说不查的照它的
+    #[test]
+    fn process_lookup_is_on() {
+        for (mode, want) in [
+            ("", "always"),
+            ("find-process-mode: strict\n", "always"),
+            ("find-process-mode: off\n", "off"),
+            // 内核读它不分大小写
+            ("find-process-mode: Off\n", "Off"),
+        ] {
+            let out = built(&format!("{mode}proxies: []"), &Settings::default());
+            assert_eq!(out["find-process-mode"], want, "{mode}");
+        }
+        for (route, rules) in [
+            ("", json!([])),
+            (r#""route": null,"#, json!([])),
+            (
+                r#""route": {"rules": [{"outbound": "d"}]},"#,
+                json!([{"outbound": "d"}]),
+            ),
+        ] {
+            let out = sb(&format!(r#"{{{route} "outbounds": []}}"#));
+            assert_eq!(out["route"]["find_process"], true, "{route}");
+            assert_eq!(out["route"]["rules"], rules, "{route}");
         }
     }
 

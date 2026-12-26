@@ -14,7 +14,7 @@ pub struct Conn {
     pub host: String,
     /// 从策略组到节点
     pub chain: String,
-    /// 命中的规则 · 协议
+    /// 程序 · 命中的规则 · 协议
     pub detail: String,
     pub up: u64,
     pub down: u64,
@@ -70,11 +70,12 @@ pub fn parse(v: &Value) -> Vec<Conn> {
             let rule = format!("{} {}", text(&c["rule"]), text(&c["rulePayload"]));
             let rule = rule.split(" => ").next().unwrap_or("").trim();
             let network = text(&m["network"]).to_uppercase();
+            let process = process_name(m);
             Some(Conn {
                 id: c["id"].as_str()?.into(),
                 host: format!("{host}:{port}"),
                 chain: chain.join(" → "),
-                detail: [rule, &network]
+                detail: [&process, rule, &network]
                     .into_iter()
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
@@ -115,6 +116,25 @@ fn rule_key(metadata: &Value) -> Key {
         ),
         ip: usable(Match::Ip, ip),
     }
+}
+
+/// mihomo 直接给程序名；sing-box 只给路径，后面可能跟着“ (用户名)”，查不到时只给一个用户编号
+fn process_name(metadata: &Value) -> String {
+    let text = |key: &str| metadata[key].as_str().unwrap_or("");
+    let name = text("process");
+    if !name.is_empty() {
+        return name.into();
+    }
+    let path = text("processPath");
+    // Windows 的 `Program Files (x86)` 里也有 " ("，只去掉结尾的那一段
+    let path = path
+        .rsplit_once(" (")
+        .filter(|(_, user)| user.ends_with(')'))
+        .map_or(path, |(path, _)| path);
+    // 不带分隔符的是用户编号
+    path.rsplit_once(['/', '\\'])
+        .map_or("", |(_, name)| name)
+        .into()
 }
 
 /// RFC 3339 → Unix 秒。内核的连接开始时间只有这一种写法，不为它引日期库
@@ -448,6 +468,39 @@ mod tests {
             let key = &c[0].key;
             assert_eq!((&*key.domain, &*key.ip), (domain, ip), "{meta}");
         }
+    }
+
+    /// mihomo 直接给名字；sing-box 只有路径，后面可能跟着用户名，查不到时只有用户编号
+    #[test]
+    fn process_name_cases() {
+        for (meta, want) in [
+            (r#"{"process":"Safari"}"#, "Safari"),
+            (
+                r#"{"process":"Chrome Helper (GPU)","processPath":"/a/Chrome Helper (GPU)"}"#,
+                "Chrome Helper (GPU)",
+            ),
+            (
+                r#"{"processPath":"/Applications/A b.app/Contents/MacOS/A b (me)"}"#,
+                "A b",
+            ),
+            (
+                r#"{"processPath":"C:\\Program Files (x86)\\x\\a.exe"}"#,
+                "a.exe",
+            ),
+            (r#"{"processPath":"501"}"#, ""),
+            (r#"{"process":"","processPath":""}"#, ""),
+            ("{}", ""),
+        ] {
+            let meta: Value = serde_json::from_str(meta).unwrap();
+            assert_eq!(process_name(&meta), want, "{meta}");
+        }
+        // 写在那一行上，连接页能按它筛
+        let c = list(
+            r#"{"connections":[{"id":"x","rule":"DOMAIN","rulePayload":"a",
+          "metadata":{"process":"Safari","network":"tcp"}}]}"#,
+        );
+        assert_eq!(c[0].detail, "Safari · DOMAIN a · TCP");
+        assert!(c[0].matches("safari"));
     }
 
     #[test]

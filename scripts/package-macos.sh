@@ -35,8 +35,11 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/icon.icns"
 
-# 先签里面的内核，再签整包
-codesign --force --sign - "$app/Contents/MacOS/mihomo" "$app/Contents/MacOS/sing-box"
+# 先签里面的内核，再签整包。内核的签名标识必须带点：macOS 27 上不带点的进程读套接字表只看得到自己的
+# （实测），内核认不出连接是哪个程序的，按程序的规则也就不命中。codesign 缺省给的 `文件名-哈希` 就不带
+for kernel in mihomo sing-box; do
+  codesign --force --sign - --identifier "io.cantabox.gui.$kernel" "$app/Contents/MacOS/$kernel"
+done
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 
