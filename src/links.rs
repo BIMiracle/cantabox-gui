@@ -1,6 +1,7 @@
 //! 节点链接（`ss://`、`vmess://` 这些，一条或一份列表）→ Clash 配置。纯函数。
 //! 不用 mihomo 自带的转换：它只在节点集里用，开 TUN 时服务读不到那个文件，节点集加载完之前流量还会直连。
 //! 字段对照 mihomo 1.19.35 的 `common/convert`。链接里就是口令，报错和日志都不带它。
+use crate::config::relay::FORCED;
 use crate::subscription::{b64_decode, clean, percent_decode};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::HashSet;
@@ -12,7 +13,25 @@ pub struct Converted {
 }
 
 /// 认得的协议。`http(s)` 不在里面：单独一个网址是订阅地址
-const SCHEMES: [&str; 4] = ["ss", "trojan", "vless", "vmess"];
+const SCHEMES: [&str; 17] = [
+    "ss",
+    "ssr",
+    "vmess",
+    "vless",
+    "trojan",
+    "hysteria",
+    "hysteria2",
+    "hy2",
+    "tuic",
+    "anytls",
+    "socks",
+    "socks5",
+    "socks5h",
+    "naive",
+    "naive+https",
+    "naive+quic",
+    "snell",
+];
 
 /// 一行开头的协议（小写）和后面的部分
 fn scheme(line: &str) -> Option<(&'static str, &str)> {
@@ -136,6 +155,16 @@ fn parse(scheme: &str, rest: &str) -> Option<(String, Mapping)> {
         "trojan" => trojan(rest),
         "vless" => xray("vless", rest),
         "vmess" => vmess(rest),
+        "ssr" => ssr(rest),
+        "hysteria" => hysteria(rest),
+        // ponytail: `hysteria2+realm` 没认（算作跳过），要时照上游的 `realm-opts` 补
+        "hysteria2" | "hy2" => hysteria2(rest),
+        "tuic" => tuic(rest),
+        "anytls" => anytls(rest),
+        "socks" | "socks5" | "socks5h" => socks(rest),
+        "naive" | "naive+https" => naive(rest, false),
+        "naive+quic" => naive(rest, true),
+        "snell" => snell(rest),
         _ => None,
     }
 }
@@ -559,6 +588,204 @@ fn vmess(rest: &str) -> Option<(String, Mapping)> {
     Some((name.unwrap_or_else(|| percent_decode(fragment)), m))
 }
 
+fn hysteria2(rest: &str) -> Option<(String, Mapping)> {
+    let link = split(rest)?;
+    // 端口可以是一段（`443,5000-6000`）：第一个当端口，整段给内核跳着用
+    let port = match link.port.split([',', '-']).next()? {
+        "" => 443,
+        first => number(first)?,
+    };
+    let mut m = base("hysteria2", &link.host, port);
+    let hops = link.port.contains([',', '-']);
+    put(
+        &mut m,
+        "ports",
+        if hops { &link.port } else { link.get("mport") },
+    );
+    put(&mut m, "password", &percent_decode(&link.user));
+    put(&mut m, "obfs", link.get("obfs"));
+    put(&mut m, "obfs-password", link.get("obfs-password"));
+    put(&mut m, "sni", link.get("sni"));
+    flag(&mut m, "skip-cert-verify", truthy(link.get("insecure")));
+    list(&mut m, "alpn", link.get("alpn"));
+    put(&mut m, "fingerprint", link.get("pinSHA256"));
+    put(&mut m, "up", link.get("up"));
+    put(&mut m, "down", link.get("down"));
+    Some((link.name, m))
+}
+
+fn hysteria(rest: &str) -> Option<(String, Mapping)> {
+    let link = split(rest)?;
+    let speed = |short, long| {
+        Some(link.get(short))
+            .filter(|v| !v.is_empty())
+            .unwrap_or(link.get(long))
+    };
+    let (up, down) = (speed("up", "upmbps"), speed("down", "downmbps"));
+    // 内核两个都要，缺一个整份配置就过不了自检
+    if up.is_empty() || down.is_empty() {
+        return None;
+    }
+    let mut m = base("hysteria", &link.host, link.port()?);
+    put(&mut m, "auth_str", link.get("auth"));
+    put(&mut m, "sni", link.get("peer"));
+    flag(&mut m, "skip-cert-verify", truthy(link.get("insecure")));
+    set(&mut m, "up", up);
+    set(&mut m, "down", down);
+    put(&mut m, "protocol", link.get("protocol"));
+    put(&mut m, "obfs", link.get("obfs"));
+    list(&mut m, "alpn", link.get("alpn"));
+    Some((link.name, m))
+}
+
+/// `uuid:密码` 是版本 5，只有一段的是版本 4 的 token
+fn tuic(rest: &str) -> Option<(String, Mapping)> {
+    let link = split(rest)?;
+    if link.user.is_empty() {
+        return None;
+    }
+    let mut m = base("tuic", &link.host, link.port()?);
+    match link.user.split_once(':') {
+        Some((uuid, password)) => {
+            set(&mut m, "uuid", percent_decode(uuid));
+            set(&mut m, "password", percent_decode(password));
+        }
+        None => set(&mut m, "token", percent_decode(&link.user)),
+    }
+    set(&mut m, "udp", true);
+    put(
+        &mut m,
+        "congestion-controller",
+        link.get("congestion_control"),
+    );
+    put(&mut m, "udp-relay-mode", link.get("udp_relay_mode"));
+    list(&mut m, "alpn", link.get("alpn"));
+    put(&mut m, "sni", link.get("sni"));
+    flag(&mut m, "disable-sni", link.get("disable_sni") == "1");
+    Some((link.name, m))
+}
+
+fn anytls(rest: &str) -> Option<(String, Mapping)> {
+    let link = split(rest)?;
+    let password = percent_decode(link.user.split_once(':').map_or(&link.user, |(_, p)| p));
+    if password.is_empty() {
+        return None;
+    }
+    let mut m = base("anytls", &link.host, link.port()?);
+    set(&mut m, "password", password);
+    put(&mut m, "sni", link.get("sni"));
+    flag(&mut m, "skip-cert-verify", link.get("insecure") == "1");
+    put(&mut m, "fingerprint", link.get("hpkp"));
+    set(&mut m, "udp", true);
+    Some((link.name, m))
+}
+
+/// 整个是 base64：`主机:端口:协议:加密:混淆:密码/?参数`，密码和参数又各自是 base64
+fn ssr(rest: &str) -> Option<(String, Mapping)> {
+    let (body, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let plain = decoded(body.trim_end_matches('/'))?;
+    let (main, args) = plain.split_once("/?").unwrap_or((&plain, ""));
+    // 从右往左拆：IPv6 的服务器地址里有冒号
+    let mut fields = main.rsplitn(6, ':');
+    let mut field = || fields.next();
+    let (password, obfs, method, protocol) = (field()?, field()?, field()?, field()?);
+    let (port, server) = (field()?, field()?.trim_matches(['[', ']']));
+    if server.is_empty() {
+        return None;
+    }
+    let arg = |key: &str| {
+        let mut pairs = args.split('&').filter_map(|kv| kv.split_once('='));
+        let value = pairs
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| percent_decode(v));
+        value.and_then(|v| decoded(&v)).unwrap_or_default()
+    };
+    let mut m = base("ssr", server, number(port)?);
+    set(&mut m, "cipher", method);
+    set(&mut m, "password", decoded(password)?);
+    set(&mut m, "obfs", obfs);
+    set(&mut m, "protocol", protocol);
+    set(&mut m, "udp", true);
+    put(&mut m, "obfs-param", &arg("obfsparam"));
+    put(&mut m, "protocol-param", &arg("protoparam"));
+    let name = Some(arg("remarks")).filter(|n| !n.is_empty());
+    Some((name.unwrap_or_else(|| percent_decode(fragment)), m))
+}
+
+fn socks(rest: &str) -> Option<(String, Mapping)> {
+    let link = split(rest)?;
+    let (username, password) = match link.user.split_once(':') {
+        Some((name, password)) => (percent_decode(name), percent_decode(password)),
+        // 有的写法把 `用户:密码` 整个做了 base64
+        None => {
+            let user = percent_decode(&link.user);
+            match decoded(&user).as_deref().and_then(|p| p.split_once(':')) {
+                Some((name, password)) => (name.into(), password.into()),
+                None => (user, String::new()),
+            }
+        }
+    };
+    let mut m = base("socks5", &link.host, link.port()?);
+    put(&mut m, "username", &username);
+    put(&mut m, "password", &password);
+    Some((link.name, m))
+}
+
+/// naive 和 snell 没有官方的链接写法，按常见的认
+fn naive(rest: &str, quic: bool) -> Option<(String, Mapping)> {
+    let link = split(rest)?;
+    let (username, password) = link.user.split_once(':')?;
+    let (username, password) = (percent_decode(username), percent_decode(password));
+    // 中转时两个都要，缺了整份配置应用不上
+    if username.is_empty() || password.is_empty() {
+        return None;
+    }
+    let port = match link.port.as_str() {
+        "" => 443,
+        port => number(port)?,
+    };
+    let mut m = base("naive", &link.host, port);
+    set(&mut m, "username", username);
+    set(&mut m, "password", password);
+    put(&mut m, "sni", link.get("sni"));
+    flag(&mut m, "quic", quic);
+    if link.get("uot") == "0" {
+        set(&mut m, "udp-over-tcp", false);
+    }
+    Some((link.name, m))
+}
+
+fn snell(rest: &str) -> Option<(String, Mapping)> {
+    let link = split(rest)?;
+    let user = Some(percent_decode(&link.user)).filter(|u| !u.is_empty());
+    let psk = user.unwrap_or_else(|| link.get("psk").into());
+    let version = match link.get("version") {
+        "" => 4,
+        v => v.parse::<u8>().ok().filter(|v| (1..=6).contains(v))?,
+    };
+    if psk.is_empty() {
+        return None;
+    }
+    let mut m = base("snell", &link.host, link.port()?);
+    set(&mut m, "psk", psk);
+    set(&mut m, "version", version);
+    if !matches!(link.get("obfs"), "" | "none" | "off") {
+        let mut opts = Mapping::new();
+        set(&mut opts, "mode", link.get("obfs"));
+        put(&mut opts, "host", link.get("obfs-host"));
+        set(&mut m, "obfs-opts", opts);
+    }
+    if version >= 4 {
+        put(&mut m, "userkey", link.get("userkey"));
+        if version == 6 {
+            put(&mut m, "mode", link.get("mode"));
+        }
+        // 版本 4 起交给 sing-box；更早的 sing-box 不支持，留给 mihomo
+        set(&mut m, FORCED, true);
+    }
+    Some((link.name, m))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +793,7 @@ mod tests {
     use serde_yaml_ng::Value;
 
     const UUID: &str = "11111111-2222-3333-4444-555555555555";
+    const PSK: &str = "0123456789abcdef0123456789abcdef";
     /// reality 的公钥要是 32 字节的 base64url，内核才认
     const PBK: &str = "SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc";
 
@@ -591,7 +819,21 @@ mod tests {
             )
         };
         let tls = "tls: true, client-fingerprint: chrome";
-        vec![
+        let url = |s: &str| {
+            b64(s.as_bytes())
+                .trim_end_matches('=')
+                .replace('+', "-")
+                .replace('/', "_")
+        };
+        let ssr = format!(
+            "a.example:8388:auth_aes128_md5:aes-256-cfb:tls1.2_ticket_auth:{}/?obfsparam={}&protoparam={}&remarks={}&group={}",
+            url("pw"),
+            url("o.example"),
+            url("1:x"),
+            url("名 ssr"),
+            url("g")
+        );
+        let mut all = vec![
             // ss：用户部分 base64、明文、整段 base64；插件、IPv6、名称
             (ss("a.example:8388#ss1"), node("ss1", "a.example", 8388, "")),
             (
@@ -682,7 +924,89 @@ mod tests {
                 vmess(r#"{"add":"a.example","port":8443,"id":"ID","net":"httpupgrade","path":"/u?ed=1&x=2"}"#),
                 vmess_node("a.example:8443", 8443, "alterId: 0, cipher: auto, network: ws, ws-opts: {path: '/u?x=2', v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true}"),
             ),
-        ]
+        ];
+        let more = [
+            // hysteria2：端口缺省 443，整个用户部分是密码
+            (
+                format!("hysteria2://p%40w+@a.example?sni=s.example&obfs=salamander&obfs-password=op&insecure=1&pinSHA256={pcs}&up=10&down=100&alpn=h3#hy2"),
+                format!("{{name: hy2, type: hysteria2, server: a.example, port: 443, password: 'p@w+', sni: s.example, obfs: salamander, obfs-password: op, skip-cert-verify: true, fingerprint: {pcs}, up: '10', down: '100', alpn: [h3]}}"),
+            ),
+            (
+                "hy2://user:pw@a.example:443,5000-6000/?sni=s.example#hop".into(),
+                "{name: hop, type: hysteria2, server: a.example, port: 443, ports: '443,5000-6000', password: 'user:pw', sni: s.example}".into(),
+            ),
+            // `mport` 是一些面板的写法，上游不读
+            (
+                "hy2://pw@[2001:db8::1]:8443?mport=5000-6000#mport".into(),
+                "{name: mport, type: hysteria2, server: '2001:db8::1', port: 8443, ports: 5000-6000, password: pw}".into(),
+            ),
+            (
+                "hysteria://a.example:8443?auth=secret&peer=s.example&insecure=1&upmbps=10&downmbps=50&protocol=udp&obfs=xyz&alpn=h3#hy1".into(),
+                "{name: hy1, type: hysteria, server: a.example, port: 8443, auth_str: secret, sni: s.example, skip-cert-verify: true, up: '10', down: '50', protocol: udp, obfs: xyz, alpn: [h3]}".into(),
+            ),
+            (
+                format!("tuic://{UUID}:p%40w@a.example:443?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=s.example&disable_sni=1#tuic"),
+                format!("{{name: tuic, type: tuic, server: a.example, port: 443, uuid: {UUID}, password: 'p@w', udp: true, congestion-controller: bbr, udp-relay-mode: native, alpn: [h3], sni: s.example, disable-sni: true}}"),
+            ),
+            (
+                "tuic://tok@a.example:443#tuic4".into(),
+                "{name: tuic4, type: tuic, server: a.example, port: 443, token: tok, udp: true}".into(),
+            ),
+            // 上游另外写了内核并不认的 `username`
+            (
+                format!("anytls://p%40w@a.example:443?sni=s.example&insecure=1&hpkp={pcs}#any"),
+                format!("{{name: any, type: anytls, server: a.example, port: 443, password: 'p@w', sni: s.example, skip-cert-verify: true, fingerprint: {pcs}, udp: true}}"),
+            ),
+            (
+                format!("ssr://{}", url(&ssr)),
+                "{name: 名 ssr, type: ssr, server: a.example, port: 8388, cipher: aes-256-cfb, password: pw, obfs: tls1.2_ticket_auth, protocol: auth_aes128_md5, udp: true, obfs-param: o.example, protocol-param: '1:x'}".into(),
+            ),
+            // socks。上游不解用户部分里的 `%`，还会给不走 TLS 的节点写 `skip-cert-verify`
+            (
+                "socks5://u:p%40w@a.example:1080#s5".into(),
+                "{name: s5, type: socks5, server: a.example, port: 1080, username: u, password: 'p@w'}".into(),
+            ),
+            (
+                format!("socks://{}@a.example:1080#s64", b64(b"u:pw")),
+                "{name: s64, type: socks5, server: a.example, port: 1080, username: u, password: pw}".into(),
+            ),
+            (
+                "socks5h://a.example:1081".into(),
+                "{name: 'a.example:1081', type: socks5, server: a.example, port: 1081}".into(),
+            ),
+            // naive、snell 上游不认
+            (
+                "naive+https://us%40r:p%40w@a.example:8443?sni=s.example#naive".into(),
+                "{name: naive, type: naive, server: a.example, port: 8443, username: 'us@r', password: 'p@w', sni: s.example}".into(),
+            ),
+            (
+                "naive://u:p@a.example?uot=0#naive-h2".into(),
+                "{name: naive-h2, type: naive, server: a.example, port: 443, username: u, password: p, udp-over-tcp: false}".into(),
+            ),
+            (
+                "naive+quic://u:p@a.example:443#naive-quic".into(),
+                "{name: naive-quic, type: naive, server: a.example, port: 443, username: u, password: p, quic: true}".into(),
+            ),
+            (
+                format!("snell://{PSK}@a.example:443?version=4&obfs=http&obfs-host=h.example&userkey=uk#sn4"),
+                format!("{{name: sn4, type: snell, server: a.example, port: 443, psk: {PSK}, version: 4, obfs-opts: {{mode: http, host: h.example}}, userkey: uk, cantabox-relay: true}}"),
+            ),
+            (
+                format!("snell://a.example:443?psk={PSK}&obfs=none#sn-query"),
+                format!("{{name: sn-query, type: snell, server: a.example, port: 443, psk: {PSK}, version: 4, cantabox-relay: true}}"),
+            ),
+            (
+                format!("snell://{PSK}@a.example:443?version=6&mode=unshaped#sn6"),
+                format!("{{name: sn6, type: snell, server: a.example, port: 443, psk: {PSK}, version: 6, mode: unshaped, cantabox-relay: true}}"),
+            ),
+            // v3 sing-box 不支持，留给 mihomo
+            (
+                format!("snell://{PSK}@a.example:443?version=3&obfs=tls#sn3"),
+                format!("{{name: sn3, type: snell, server: a.example, port: 443, psk: {PSK}, version: 3, obfs-opts: {{mode: tls}}}}"),
+            ),
+        ];
+        all.extend(more);
+        all
     }
 
     fn yaml(text: &str) -> Value {
@@ -745,6 +1069,20 @@ mod tests {
                 )
             );
         }
+        // 缺了内核要的东西只跳过那一条：留着整份都过不了自检
+        for bad in [
+            "ss://YWVzLTEyOC1nY206cHc@a.example#no-port",
+            "trojan://a.example:443#no-password",
+            "hysteria://a.example:443?auth=x&upmbps=1#no-down",
+            "naive://u@a.example:443#no-password",
+            "snell://a.example:443?version=4#no-psk",
+            "snell://k@a.example:443?version=9#no-such-version",
+            "snell://k@a.example#no-port",
+        ] {
+            let c = convert(&format!("{}\n{bad}", one("x"))).unwrap();
+            assert_eq!(c.skipped, 1, "{bad}");
+            assert_eq!(yaml(&c.yaml)["proxies"].as_sequence().unwrap().len(), 1);
+        }
         // 一条都认不出：报错里不带链接的内容
         let e = convert("mierus://u:SECRET@a.example?port=1&protocol=TCP\nss://SECRET\ntrojan://SECRET@a.example").err().unwrap();
         assert!(!e.contains("SECRET") && !e.contains("a.example"), "{e}");
@@ -760,29 +1098,47 @@ mod tests {
         }
     }
 
-    /// 上面全部节点转出来的配置，按应用里走的路生成后过真内核的自检
+    /// 上面全部节点转出来的配置，按应用里走的路（CantaBox 类型）生成后过两个真内核的自检
     #[test]
     fn kernel_accepts_it() {
+        use crate::config::relay::RelayParams;
         use crate::kernel::{Flavor, check};
-        let bin = std::env::var_os("CANTABOX_MIHOMO")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/mihomo")
-            });
-        if !bin.exists() {
-            return eprintln!("跳过：找不到 mihomo（设置 CANTABOX_MIHOMO）");
-        }
+        let find = |var: &str, name: &str| {
+            let p = std::env::var_os(var)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("spikes/relay/bin")
+                        .join(name)
+                });
+            p.exists().then_some(p)
+        };
         let links: Vec<_> = cases().into_iter().map(|(link, _)| link).collect();
         let c = convert(&links.join("\n")).unwrap();
         assert_eq!(c.skipped, 0);
+        let (settings, params) = (Default::default(), Default::default());
+        let relay_params = RelayParams::fresh();
         let built =
-            crate::config::build(&c.yaml, &Default::default(), &Default::default()).unwrap();
+            crate::config::build_cantabox(&c.yaml, &settings, &params, &relay_params).unwrap();
+        let relay = built.relay.unwrap();
+        assert_eq!(relay.summary, "naive ×3、snell ×3");
         let d = tempfile::tempdir().unwrap();
-        // 规则要读地理数据，缺了内核会联网去下
-        use crate::update::geo::testing::{files, install};
-        install(d.path(), &files("a.example"));
-        let file = d.path().join("c.yaml");
-        std::fs::write(&file, built).unwrap();
-        check(Flavor::Mihomo, &bin, d.path(), &file).unwrap();
+        if let Some(bin) = find("CANTABOX_MIHOMO", "mihomo") {
+            // 规则要读地理数据，缺了内核会联网去下
+            use crate::update::geo::testing::{files, install};
+            install(d.path(), &files("a.example"));
+            let file = d.path().join("c.yaml");
+            std::fs::write(&file, built.mihomo).unwrap();
+            check(Flavor::Mihomo, &bin, d.path(), &file).unwrap();
+        } else {
+            eprintln!("跳过 mihomo：找不到内核（设置 CANTABOX_MIHOMO）");
+        }
+        if let Some(bin) = find("CANTABOX_SINGBOX", "sing-box") {
+            let file = d.path().join("s.json");
+            std::fs::write(&file, relay.singbox_json).unwrap();
+            check(Flavor::SingBox, &bin, d.path(), &file).unwrap();
+        } else {
+            eprintln!("跳过 sing-box：找不到内核（设置 CANTABOX_SINGBOX）");
+        }
     }
 }

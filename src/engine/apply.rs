@@ -414,6 +414,21 @@ mod tests {
         }
     }
 
+    /// 节点链接转来的 naive、snell 由 sing-box 中转
+    #[test]
+    fn naive_and_snell_links_use_the_relay() {
+        let Some(t) = t2() else { return };
+        // 转出来的规则要读地理数据，缺了内核会联网去下
+        use crate::update::geo::testing::{files, install};
+        install(&t.store.mihomo_dir(), &files("a.example"));
+        let links = "naive+https://u:p@127.0.0.1:1#n\nsnell://0123456789abcdef@127.0.0.1:1#s";
+        let (url, _) = serve(&crate::links::convert(links).unwrap().yaml);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let st = t.eng.status();
+        assert!(st.running, "{:?}", st.error);
+        assert_eq!(st.compat.as_deref(), Some("naive ×1、snell ×1"));
+    }
+
     #[test]
     fn cantabox_naive_enters_compat_mode() {
         let Some(t) = t2() else { return };

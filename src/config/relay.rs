@@ -32,6 +32,10 @@ pub struct Relay {
     pub summary: String,
 }
 
+/// 节点上写了它（`true`）就交给 sing-box。节点链接转来的 snell 才带：普通订阅里的 snell 不改派，
+/// 免得多起一个进程
+pub(crate) const FORCED: &str = "cantabox-relay";
+
 fn name_of(n: &Mapping) -> &str {
     n.get("name").and_then(Value::as_str).unwrap_or("?")
 }
@@ -107,19 +111,30 @@ fn convert(n: &Mapping) -> Result<Option<Hit>, String> {
                 udp_first,
             }))
         }
-        // mihomo 报 `userkey is only supported on version 6`，所以 v4/v5 带 userkey 的交给 sing-box，出站统一写 4
+        // mihomo 报 `userkey is only supported on version 6`，所以 v4/v5 带 userkey 的交给 sing-box；
+        // 带 `FORCED` 的 v4/v5/v6 也交。5 的协议和 4 一样，sing-box 只认 4 和 6
         Some("snell")
-            if n.contains_key("userkey") && matches!(number(n, "version"), Some(4 | 5)) =>
+            if matches!(number(n, "version"), Some(4..=6))
+                && n.get(FORCED).and_then(Value::as_bool) == Some(true)
+                || n.contains_key("userkey") && matches!(number(n, "version"), Some(4 | 5)) =>
         {
+            let v6 = number(n, "version") == Some(6);
             let mut o = json!({
                 "type": "snell",
                 "server": text(n, "server")?,
                 "server_port": port(n)?,
                 "psk": text(n, "psk")?,
-                "userkey": text(n, "userkey")?,
-                "version": 4,
+                "version": if v6 { 6 } else { 4 },
             });
-            if let Some(ob) = n.get("obfs-opts").and_then(Value::as_mapping) {
+            if n.contains_key("userkey") {
+                o["userkey"] = text(n, "userkey")?.into();
+            }
+            // 版本 6 用流量整形代替了混淆，只认 `mode`
+            if v6 {
+                if let Ok(m) = text(n, "mode") {
+                    o["mode"] = m.into();
+                }
+            } else if let Some(ob) = n.get("obfs-opts").and_then(Value::as_mapping) {
                 if let Ok(m) = text(ob, "mode") {
                     o["obfs_mode"] = m.into();
                 }
@@ -309,6 +324,32 @@ mod tests {
                 .is_none()
         );
         assert!(conv("{name: x, type: vmess, server: a, port: 1}").is_none());
+    }
+
+    /// 节点链接转来的 snell 带 `cantabox-relay`：没有 userkey、版本 6 也交给 sing-box
+    #[test]
+    fn forced_snell_goes_to_singbox() {
+        let sn = |extra: &str| {
+            format!(
+                "{{name: x, type: snell, server: a, port: 1, psk: p, cantabox-relay: true{extra}}}"
+            )
+        };
+        let out = |extra: &str| conv(&sn(extra)).unwrap();
+        for version in [4, 5] {
+            assert_eq!(
+                out(&format!(
+                    ", version: {version}, obfs-opts: {{mode: http, host: h}}"
+                )),
+                json!({"type":"snell","tag":"n0","server":"a","server_port":1,"psk":"p","version":4,"obfs_mode":"http","obfs_host":"h"})
+            );
+        }
+        // 版本 6 没有 obfs，多了 mode
+        assert_eq!(
+            out(", version: 6, mode: unshaped, obfs-opts: {mode: http}"),
+            json!({"type":"snell","tag":"n0","server":"a","server_port":1,"psk":"p","version":6,"mode":"unshaped"})
+        );
+        assert_eq!(out(", version: 6, userkey: k")["userkey"], "k");
+        assert!(conv(&sn(", version: 3")).is_none(), "sing-box 不认 3");
     }
 
     /// 面板常把端口写成字符串，mihomo 自己的节点也认这种写法
