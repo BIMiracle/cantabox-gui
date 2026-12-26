@@ -356,7 +356,7 @@ fn save(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
-/// 哪份订阅的覆写出了什么错
+/// 哪份订阅的覆写或脚本出了什么错
 pub(super) struct Told {
     id: String,
     lang: String,
@@ -370,7 +370,7 @@ impl Told {
     }
 }
 
-/// 当前订阅的覆写没有生效：在提示条里说一次，改对了、换了订阅就收回来。
+/// 当前订阅的覆写或脚本没有生效：在提示条里说一次，改对了、换了订阅就收回来。
 /// 首页横幅另外还写着“仍在用原来的”，所以关掉之后不用再说
 pub(super) fn override_error(w: &crate::MainWindow, st: &Status) {
     let name = w.global::<crate::Bridge>().get_active_sub().name;
@@ -388,13 +388,21 @@ pub(super) fn override_error(w: &crate::MainWindow, st: &Status) {
                     notice::take_back(w, seq);
                 }
                 now.map(|now| {
-                    // “是覆写的错”外面已经说了
-                    let said = tr!("订阅覆写出错：", "Subscription override failed: ");
-                    let why = now.error.strip_prefix(said).unwrap_or(&now.error);
-                    let text = trf!(
-                        "“{name}”的覆写没有生效：{why}",
-                        "The override for “{name}” did not take effect: {why}"
-                    );
+                    // 引擎那头的前缀说明了是哪一样；换成带订阅名的说法，前缀就不再念一遍
+                    let script = tr!("订阅脚本出错：", "Subscription script failed: ");
+                    let text = if let Some(why) = now.error.strip_prefix(script) {
+                        trf!(
+                            "“{name}”的脚本没有生效：{why}",
+                            "The script for “{name}” did not take effect: {why}"
+                        )
+                    } else {
+                        let said = tr!("订阅覆写出错：", "Subscription override failed: ");
+                        let why = now.error.strip_prefix(said).unwrap_or(&now.error);
+                        trf!(
+                            "“{name}”的覆写没有生效：{why}",
+                            "The override for “{name}” did not take effect: {why}"
+                        )
+                    };
                     let seq = notice::tell(w, text);
                     (now, seq)
                 })
@@ -775,7 +783,7 @@ pub(super) mod tests {
 
             // 编辑页：没改过直接退；改过的先问，再按一次是接着改
             s.open(0);
-            edit(s, 2);
+            edit(s, 3);
             escape();
             assert_eq!(b.get_editing().id, "");
             s.enter();
@@ -1115,7 +1123,7 @@ pub(super) mod tests {
     }
 
     /// 从列表点“编辑”进去，焦点在名称框里。`last` 是从最后往回数第几个：
-    /// 删除（当前的那份是灰的，不算）、覆写、编辑
+    /// 删除（当前的那份是灰的，不算）、脚本、覆写、编辑
     fn edit(s: &Screen, last: usize) {
         s.open(0);
         s.open(2);
@@ -1155,7 +1163,7 @@ pub(super) mod tests {
             let tray = Tray::new();
             with_one(s, &tray);
             let b = s.w.global::<crate::Bridge>();
-            edit(s, 2);
+            edit(s, 3);
             assert_eq!(draft(&b), ["机场", "", "mihomo", "", ""]);
             s.press('x');
             b.set_edit_url("https://b.invalid/SECRET".into());
@@ -1216,7 +1224,7 @@ pub(super) mod tests {
                 assert_eq!(b.get_edit_url(), url);
                 assert!(!b.get_edit_url_dirty(), "只是看了一眼");
             };
-            edit(s, 2);
+            edit(s, 3);
             show();
             assert!(!b.get_edit_dirty());
             b.invoke_toggle_url();
@@ -1237,14 +1245,14 @@ pub(super) mod tests {
             s.open(0);
             assert_eq!(b.get_edit_url(), "", "切走");
             // 改过再切走：草稿留着，原来的完整地址不留
-            edit(s, 2);
+            edit(s, 3);
             show();
             b.set_edit_url("http://127.0.0.1:1/b".into());
             s.open(0);
             assert_eq!(b.get_edit_url(), "http://127.0.0.1:1/b");
             assert_eq!(b.get_edit_shown(), "");
             b.set_edit_url("".into());
-            edit(s, 2);
+            edit(s, 3);
             show();
             b.set_edit_name("新的".into());
             s.open(0);
@@ -1258,7 +1266,7 @@ pub(super) mod tests {
             assert_eq!((b.get_notice_kind(), &*b.get_edit_url()), (2, ""));
 
             // 已经在别处删掉了：说一声
-            edit(s, 2);
+            edit(s, 3);
             tray.store.remove_sub("a");
             b.invoke_toggle_url();
             s.until(|| b.get_notice_kind() == 4);
@@ -1320,11 +1328,11 @@ pub(super) mod tests {
             let tray = Tray::new();
             with_one(s, &tray);
             let b = s.w.global::<crate::Bridge>();
-            edit(s, 2);
+            edit(s, 3);
             s.open(7);
             assert_eq!(b.get_editing().id, "");
             // 保存中的要等结果
-            edit(s, 2);
+            edit(s, 3);
             b.invoke_save_sub();
             s.open(0);
             assert_eq!(b.get_editing().id, "a");
@@ -1376,6 +1384,23 @@ pub(super) mod tests {
             // 又写错成原来那样：是新的一次
             write("other: 1");
             told("other");
+            // 订阅自己的脚本坏了：说的是脚本，不是覆写
+            write("prepend-rules: []");
+            let script = |text: Option<&str>| {
+                tray.store.write_sub_script("a", text).unwrap();
+                let _ = tray.engine.apply();
+                refresh();
+            };
+            script(Some("function main(c) { oops() }"));
+            let text = b.get_notice();
+            assert!(
+                text.starts_with("“机场”的脚本没有生效：") && text.contains("oops"),
+                "{text}"
+            );
+            assert!(!text.contains("订阅脚本出错"), "同一件事说了两遍：{text}");
+            script(None);
+            assert_eq!(b.get_notice(), "");
+            write("other: 1");
             // 换了订阅，说的就不是现在这份了
             tray.have("b", "备用", 2);
             tray.use_sub(Some("b"));
@@ -1405,7 +1430,7 @@ pub(super) mod tests {
         }
     }
 
-    /// 五个按钮一直都在，用不了的变灰、焦点跳过去；删除问过再取消，焦点回到垃圾桶
+    /// 六个按钮一直都在，用不了的变灰、焦点跳过去；删除问过再取消，焦点回到垃圾桶
     #[test]
     fn buttons_that_cannot_be_used_are_skipped() {
         on_screen(|s| {
@@ -1428,6 +1453,7 @@ pub(super) mod tests {
             b.on_activate_sub(add("切换"));
             b.on_update_sub(add("更新"));
             b.on_edit_override(add("覆写"));
+            b.on_edit_sub_script(add("脚本"));
             b.on_remove_sub(add("删掉了"));
             let edit = add("编辑");
             b.on_edit_sub(move |row| edit(row.id));
@@ -1440,11 +1466,11 @@ pub(super) mod tests {
             assert!(press(1).is_empty(), "垃圾桶要先问");
             // 焦点在“取消”上，按了回到垃圾桶
             s.enter();
-            assert_eq!(press(3), ["覆写 c", "编辑 c", "切换 c"]);
+            assert_eq!(press(4), ["脚本 c", "覆写 c", "编辑 c", "切换 c"]);
             assert!(press(1).is_empty());
             s.enter();
             assert_eq!(press(3), ["编辑 b", "更新 b", "切换 b"]);
-            assert_eq!(press(3), ["覆写 a", "编辑 a", "更新 a"]);
+            assert_eq!(press(4), ["脚本 a", "覆写 a", "编辑 a", "更新 a"]);
         });
     }
 
@@ -1470,7 +1496,7 @@ pub(super) mod tests {
                     let skip = usize::from(key == Key::Tab && b.get_edit_url_dirty());
                     (skip..n).for_each(|_| s.press(key));
                 };
-                edit(s, 2);
+                edit(s, 3);
                 press();
                 s.enter();
                 assert_eq!(b.get_editing().id, "", "{button}：没改过也问");
@@ -1530,7 +1556,7 @@ pub(super) mod tests {
                 s.until(|| b.get_notice_kind() != 1);
                 assert!(!b.get_edit_busy());
             };
-            edit(s, 2);
+            edit(s, 3);
             b.set_edit_name("新的".into());
             b.set_edit_url("/没有这个文件.yaml".into());
             #[cfg(windows)]
@@ -1553,7 +1579,7 @@ pub(super) mod tests {
             assert_eq!(tray.store.list_subs()[0].name, "新的");
 
             // 在别处删掉了：说清楚，能回列表
-            edit(s, 3);
+            edit(s, 4);
             b.set_edit_name("再改".into());
             tray.store.remove_sub("a");
             reload(&s.w.as_weak(), &l, |_| ());
@@ -1575,7 +1601,7 @@ pub(super) mod tests {
             let tray = Tray::new();
             with_one(s, &tray);
             let b = s.w.global::<crate::Bridge>();
-            edit(s, 2);
+            edit(s, 3);
             b.set_edit_name("新的".into());
             b.invoke_save_sub();
             s.back_and_enter(1);

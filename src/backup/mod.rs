@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// 2 = 带覆写文件，3 = 不止一个全局脚本。旧的照常能读
-const FORMAT: u32 = 3;
+/// 2 = 带覆写文件，3 = 不止一个全局脚本，4 = 订阅带自己的脚本。旧的照常能读
+const FORMAT: u32 = 4;
 pub const LIMIT: u64 = 64 << 20;
 /// 定时备份留几份
 pub const KEEP: usize = 10;
@@ -158,6 +158,9 @@ struct Sub {
     body: String,
     #[serde(rename = "override", default)]
     overlay: Option<String>,
+    /// 订阅自己的脚本
+    #[serde(default)]
+    script: Option<String>,
 }
 
 fn read_err(e: std::io::Error) -> String {
@@ -175,10 +178,12 @@ pub fn export(store: &Store) -> Result<Vec<u8>, String> {
         .map(|meta| {
             let body = store.read_body(&meta.id).map_err(read_err)?;
             let overlay = store.read_override(Some(&meta.id)).map_err(read_err)?;
+            let script = store.read_sub_script(&meta.id).map_err(read_err)?;
             Ok(Sub {
                 meta,
                 body,
                 overlay,
+                script,
             })
         })
         .collect::<Result<_, String>>()?;
@@ -317,6 +322,9 @@ pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
         store
             .write_override(Some(&s.meta.id), s.overlay.as_deref())
             .map_err(write_err)?;
+        store
+            .write_sub_script(&s.meta.id, s.script.as_deref())
+            .map_err(write_err)?;
     }
     for old in store.list_subs() {
         if !b.subs.iter().any(|s| s.meta.id == old.id) {
@@ -395,7 +403,7 @@ mod tests {
         };
         let bytes = export(&from).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["cantabox_backup"], 3);
+        assert_eq!(v["cantabox_backup"], 4);
         let dirty = || {
             let (d, to) = store();
             for id in [None, Some("a1"), Some("b2")] {
@@ -496,12 +504,17 @@ mod tests {
     #[test]
     fn scripts_are_backed_up() {
         let (_a, from) = filled();
+        from.write_sub_script("a1", Some("订阅的")).unwrap();
         let bytes = export(&from).unwrap();
         let read = |s: &Store, id: &str| std::fs::read_to_string(s.script_file(id).unwrap()).ok();
+        let subs = |s: &Store| ["a1", "b2"].map(|id| s.read_sub_script(id).unwrap());
         let dirty = || {
             let (d, to) = store();
             for id in ["script", "0a1b2c3d", "ffffffff"] {
                 std::fs::write(to.script_file(id).unwrap(), "本机的").unwrap();
+            }
+            for id in ["a1", "b2"] {
+                to.write_sub_script(id, Some("本机的")).unwrap();
             }
             std::fs::write(d.path().join("scripts/notes.txt"), "不是我们的").unwrap();
             (d, to)
@@ -514,7 +527,24 @@ mod tests {
         );
         let files = |s: &Store| ["script", "0a1b2c3d", "ffffffff"].map(|id| read(s, id));
         assert_eq!(files(&to), [Some("X".into()), Some("Z".into()), None]);
+        assert_eq!(subs(&to), [Some("订阅的".into()), None]);
         assert!(d.path().join("scripts/notes.txt").exists());
+
+        // 格式 3 的备份还没有订阅脚本：照样恢复，那份订阅就是没有
+        let mut old: Value = serde_json::from_slice(&bytes).unwrap();
+        old["cantabox_backup"] = json!(3);
+        for sub in old["subs"].as_array_mut().unwrap() {
+            sub.as_object_mut().unwrap().remove("script");
+        }
+        let (_c, restored) = dirty();
+        write(
+            &restored,
+            &parse(&serde_json::to_vec(&old).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(subs(&restored), [None, None]);
+        assert_eq!(files(&restored), files(&to));
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -642,6 +672,7 @@ mod tests {
             ("/subs/0/meta/interval_set", json!(0), false),
             ("/subs/0/meta/selected", json!({}), false),
             ("/subs/0/override", Value::Null, false),
+            ("/subs/0/script", json!("Y"), false),
             ("/override", json!("dns: {ipv6: true}"), false),
             ("/script", json!("Y"), false),
             ("/scripts/0a1b2c3d", json!("Y"), false),
@@ -723,7 +754,7 @@ mod tests {
         for (case, bytes) in [
             ("不是 JSON", b"proxies: []".to_vec()),
             ("别的 JSON", b"{}".to_vec()),
-            ("新版本", with("/cantabox_backup", json!(4))),
+            ("新版本", with("/cantabox_backup", json!(5))),
             ("版本 0", with("/cantabox_backup", json!(0))),
             ("全局覆写", with("/override", json!("rules: []"))),
             ("订阅覆写", with("/subs/1/override", json!("dns: {"))),
@@ -781,7 +812,7 @@ mod tests {
         ] {
             assert!(parse(&bytes).is_err(), "{case}");
         }
-        let e = parse(&with("/cantabox_backup", json!(4))).unwrap_err();
+        let e = parse(&with("/cantabox_backup", json!(5))).unwrap_err();
         assert!(e.contains("请升级应用"), "{e}");
         // 指向不存在订阅的 active 当作没有，不拒绝整份备份
         let b = parse(&with("/settings/active", json!("zz"))).unwrap();

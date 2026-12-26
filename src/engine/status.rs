@@ -48,7 +48,7 @@ pub struct Status {
     /// 配置换过几次。脚本、覆写存了盘会自动应用，窗口靠它知道规则要重读
     #[serde(default)]
     pub applied: u64,
-    /// 全局覆写、当前订阅自己的覆写上次出错原因（第七阶段设计 §3.1）
+    /// 全局覆写、当前订阅自己的覆写或脚本上次出错原因（第七阶段设计 §3.1）
     pub override_error: Option<String>,
     pub sub_override_error: Option<String>,
     pub import: Option<PendingImport>,

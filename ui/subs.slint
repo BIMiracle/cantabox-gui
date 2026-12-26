@@ -120,7 +120,7 @@ component SubItem inherits Escape {
             }
             VerticalLayout {
                 alignment: center;
-                // 五个一直都在，用不了的变灰：每行上下对齐，换了当前订阅也不跳位置
+                // 六个一直都在，用不了的变灰：每行上下对齐，换了当前订阅也不跳位置
                 if !root.confirming: HorizontalLayout {
                     spacing: 4px;
                     RowIcon {
@@ -157,6 +157,15 @@ component SubItem inherits Escape {
                         reason: @tr("sing-box 订阅不过覆写");
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { Bridge.edit-override(root.sub.id); }
+                    }
+                    RowIcon {
+                        icon: "M8 7L3 12L8 17M16 7L21 12L16 17";
+                        label: @tr("脚本 {}", root.sub.name);
+                        // 脚本改的也是 mihomo 那种结构
+                        enabled: root.sub.kind != "sing-box";
+                        reason: @tr("sing-box 订阅不过脚本");
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { Bridge.edit-sub-script(root.sub.id); }
                     }
                     RowIcon {
                         icon: Icons.trash;

@@ -604,6 +604,8 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         .ensure_override(
             Some(id.as_str()).filter(|id| !id.is_empty())
         )));
+    hook!(on_edit_sub_script, |wk, l, id| edit(&wk, &l, |s| s
+        .ensure_sub_script(&id)));
     hook!(on_open_data_dir, |wk, l| open_data_dir(&wk, &l.dir));
     hook!(on_claim_links, |wk, _l, row| claim_links(&wk, row));
     hook!(on_release_links, |wk, _l, row| change_links(

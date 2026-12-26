@@ -1853,8 +1853,8 @@ mod tests {
             let log = asked.clone();
             b.on_update_sub(move |id| log.borrow_mut().push(format!("更新 {id}")));
             s.open(2);
-            // 最后一行从后往前：删除、覆写、编辑、更新、设为当前
-            for _ in 0..5 {
+            // 最后一行从后往前：删除、脚本、覆写、编辑、更新、设为当前
+            for _ in 0..6 {
                 s.press(Key::Backtab);
             }
             let enter = || {

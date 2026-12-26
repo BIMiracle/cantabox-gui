@@ -1029,6 +1029,12 @@ msgstr "Overrides do not apply to sing-box subscriptions"
 msgid "覆写 {}"
 msgstr "Override for {}"
 
+msgid "sing-box 订阅不过脚本"
+msgstr "Scripts do not apply to sing-box subscriptions"
+
+msgid "脚本 {}"
+msgstr "Script for {}"
+
 msgid "启用 {}"
 msgstr "Enable {}"
 
