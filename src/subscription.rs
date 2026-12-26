@@ -271,7 +271,7 @@ pub fn parse_userinfo(h: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
     (used, get("total"), get("expire"))
 }
 
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
     for c in s.trim_end_matches('=').bytes() {
         let v = match c {

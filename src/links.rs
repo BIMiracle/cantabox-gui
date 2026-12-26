@@ -1,0 +1,788 @@
+//! 节点链接（`ss://`、`vmess://` 这些，一条或一份列表）→ Clash 配置。纯函数。
+//! 不用 mihomo 自带的转换：它只在节点集里用，开 TUN 时服务读不到那个文件，节点集加载完之前流量还会直连。
+//! 字段对照 mihomo 1.19.35 的 `common/convert`。链接里就是口令，报错和日志都不带它。
+use crate::subscription::{b64_decode, clean, percent_decode};
+use serde_yaml_ng::{Mapping, Value};
+use std::collections::HashSet;
+
+pub struct Converted {
+    pub yaml: String,
+    /// 认不出、没转的有几条
+    pub skipped: u32,
+}
+
+/// 认得的协议。`http(s)` 不在里面：单独一个网址是订阅地址
+const SCHEMES: [&str; 4] = ["ss", "trojan", "vless", "vmess"];
+
+/// 一行开头的协议（小写）和后面的部分
+fn scheme(line: &str) -> Option<(&'static str, &str)> {
+    let (s, rest) = line.trim().split_once("://")?;
+    let known = SCHEMES.into_iter().find(|k| s.eq_ignore_ascii_case(k))?;
+    Some((known, rest))
+}
+
+fn decoded(s: &str) -> Option<String> {
+    String::from_utf8(b64_decode(s)?).ok()
+}
+
+/// 是节点链接就给出明文：原样，或整份 base64 解开后
+pub fn text(body: &str) -> Option<String> {
+    // Windows 上存的文件开头可能带 BOM
+    let body = body.trim_start_matches('\u{feff}');
+    let known = |t: &str| t.lines().any(|l| scheme(l).is_some());
+    if known(body) {
+        return Some(body.into());
+    }
+    let compact: String = body.split_whitespace().collect();
+    decoded(&compact).filter(|plain| known(plain))
+}
+
+pub fn convert(text: &str) -> Result<Converted, String> {
+    let (mut nodes, mut names, mut skipped) = (Vec::new(), Vec::new(), 0);
+    // 组名、内核自带的出站名不能和节点重
+    let mut taken: HashSet<String> = [
+        "PROXY",
+        "AUTO",
+        "GLOBAL",
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "PASS",
+        "COMPATIBLE",
+    ]
+    .map(String::from)
+    .into();
+    for line in text.lines().map(str::trim) {
+        let Some((hint, mut node)) = scheme(line).and_then(|(s, rest)| parse(s, rest)) else {
+            // `STATUS=…` 这类说明行不算
+            skipped += u32::from(line.contains("://"));
+            continue;
+        };
+        let mut name = clean(&hint, 64);
+        if name.is_empty() {
+            let server = node["server"].as_str().unwrap_or_default();
+            let port = node["port"].as_u64().unwrap_or_default();
+            name = match server.contains(':') {
+                true => clean(&format!("[{server}]:{port}"), 64),
+                false => clean(&format!("{server}:{port}"), 64),
+            };
+        }
+        let name = unused_name(&name, &mut taken);
+        set(&mut node, "name", name.clone());
+        names.push(Value::from(name));
+        // ponytail: 一条内核不认的节点（加密方式之类）会让整份过不了自检，报错里有是第几个；
+        // 要跳过坏节点，就按报错里的序号去掉再试
+        nodes.push(Value::from(node));
+    }
+    if nodes.is_empty() {
+        return Err(tr!(
+            "里面没有认得的节点链接",
+            "It has no node links we recognize"
+        )
+        .into());
+    }
+    let mut select = Mapping::new();
+    set(&mut select, "name", "PROXY");
+    set(&mut select, "type", "select");
+    let mut choices = vec![Value::from("AUTO")];
+    choices.extend(names.iter().cloned());
+    set(&mut select, "proxies", choices);
+    let mut auto = Mapping::new();
+    set(&mut auto, "name", "AUTO");
+    set(&mut auto, "type", "url-test");
+    set(&mut auto, "proxies", names);
+    set(&mut auto, "url", "https://www.gstatic.com/generate_204");
+    set(&mut auto, "interval", 300);
+    let rules = [
+        "GEOIP,LAN,DIRECT,no-resolve",
+        "GEOSITE,cn,DIRECT",
+        "GEOIP,CN,DIRECT",
+        "MATCH,PROXY",
+    ];
+    let mut config = Mapping::new();
+    set(&mut config, "proxies", nodes);
+    set(
+        &mut config,
+        "proxy-groups",
+        vec![select, auto]
+            .into_iter()
+            .map(Value::from)
+            .collect::<Vec<_>>(),
+    );
+    set(
+        &mut config,
+        "rules",
+        rules.into_iter().map(Value::from).collect::<Vec<_>>(),
+    );
+    Ok(Converted {
+        yaml: serde_yaml_ng::to_string(&config).map_err(|e| e.to_string())?,
+        skipped,
+    })
+}
+
+/// `name` 没人用就是它，有就在后面加编号；用掉的记下来
+fn unused_name(name: &str, taken: &mut HashSet<String>) -> String {
+    let numbered = (2..).map(|n| format!("{name} {n}"));
+    let mut all = std::iter::once(name.to_string()).chain(numbered);
+    let free = all.find(|n| !taken.contains(n)).unwrap_or_default();
+    taken.insert(free.clone());
+    free
+}
+
+/// 名称（可能是空的）和节点；认不出是 None
+fn parse(scheme: &str, rest: &str) -> Option<(String, Mapping)> {
+    match scheme {
+        "ss" => ss(rest),
+        "trojan" => trojan(rest),
+        "vless" => xray("vless", rest),
+        "vmess" => vmess(rest),
+        _ => None,
+    }
+}
+
+// ---- 拆链接 ----
+
+/// `协议://` 后面的部分拆开。用户部分原样给，各协议的解码办法不一样
+struct Link {
+    user: String,
+    host: String,
+    /// 主机后面冒号后的原文
+    port: String,
+    query: Vec<(String, String)>,
+    name: String,
+}
+
+impl Link {
+    /// 没有的参数是空串
+    fn get(&self, key: &str) -> &str {
+        let found = self.query.iter().find(|(k, _)| k == key);
+        found.map_or("", |(_, v)| v)
+    }
+
+    fn port(&self) -> Option<u16> {
+        number(&self.port)
+    }
+}
+
+fn number(port: &str) -> Option<u16> {
+    port.parse().ok().filter(|p| *p != 0)
+}
+
+fn split(rest: &str) -> Option<Link> {
+    let (rest, name) = rest.split_once('#').unwrap_or((rest, ""));
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    // 先找 @：没转义的 base64 口令里可能有 `/`
+    let (user, at) = rest.rsplit_once('@').unwrap_or(("", rest));
+    let at = at.split('/').next()?;
+    let (host, port) = match at.strip_prefix('[') {
+        Some(v6) => {
+            let (host, port) = v6.split_once(']')?;
+            (host, port.strip_prefix(':').unwrap_or(""))
+        }
+        None => at.split_once(':').unwrap_or((at, "")),
+    };
+    let host = percent_decode(host);
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    let pairs = query.split('&').filter_map(|kv| kv.split_once('='));
+    let decode = |s: &str| percent_decode(&s.replace('+', " "));
+    Some(Link {
+        user: user.into(),
+        host,
+        port: port.into(),
+        query: pairs.map(|(k, v)| (decode(k), decode(v))).collect(),
+        name: percent_decode(name),
+    })
+}
+
+// ---- 拼节点 ----
+
+fn set(m: &mut Mapping, key: &str, value: impl Into<Value>) {
+    m.insert(key.into(), value.into());
+}
+
+/// 空的不写：内核的缺省值就是空
+fn put(m: &mut Mapping, key: &str, value: &str) {
+    if !value.is_empty() {
+        set(m, key, value);
+    }
+}
+
+/// 逗号分开的单子
+fn list(m: &mut Mapping, key: &str, value: &str) {
+    if !value.is_empty() {
+        set(
+            m,
+            key,
+            value.split(',').map(Value::from).collect::<Vec<_>>(),
+        );
+    }
+}
+
+/// 只有一项的单子：内核这几个字段要单子，链接里只给一个
+fn single(m: &mut Mapping, key: &str, value: &str) {
+    if !value.is_empty() {
+        set(m, key, vec![Value::from(value)]);
+    }
+}
+
+/// 子表里什么都没有就整个不写
+fn nest(m: &mut Mapping, key: &str, value: Mapping) {
+    if !value.is_empty() {
+        set(m, key, value);
+    }
+}
+
+fn truthy(value: &str) -> bool {
+    matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
+}
+
+fn flag(m: &mut Mapping, key: &str, on: bool) {
+    if on {
+        set(m, key, true);
+    }
+}
+
+/// `name` 先占位，排在最前，`convert` 里填
+fn base(kind: &str, server: &str, port: u16) -> Mapping {
+    let mut m = Mapping::new();
+    set(&mut m, "name", "");
+    set(&mut m, "type", kind);
+    set(&mut m, "server", server);
+    set(&mut m, "port", port);
+    m
+}
+
+// ---- 各协议 ----
+
+/// 三种写法：用户部分是 `方法:密码` 的 base64、明文，或 `@` 在内整段 base64
+fn ss(rest: &str) -> Option<(String, Mapping)> {
+    let pair = |s: &str| {
+        let (a, b) = s.split_once(':')?;
+        Some((a.to_string(), b.to_string()))
+    };
+    let (body, tail) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    let (link, (method, password)) = if body.contains('@') {
+        let link = split(rest)?;
+        let secret = match link.user.split_once(':') {
+            Some((m, p)) => (percent_decode(m), percent_decode(p)),
+            None => pair(&decoded(&percent_decode(&link.user))?)?,
+        };
+        (link, secret)
+    } else {
+        // 解出来的是明文，不再做 `%` 解码；里面的 `#`、`?` 是密码的一部分，先把它和主机分开
+        let plain = decoded(&percent_decode(body.trim_end_matches('/')))?;
+        let (user, at) = plain.rsplit_once('@')?;
+        (split(&format!("{at}{tail}"))?, pair(user)?)
+    };
+    let mut m = base("ss", &link.host, link.port()?);
+    set(&mut m, "cipher", method);
+    set(&mut m, "password", password);
+    set(&mut m, "udp", true);
+    let uot = link.get("uot") == "1" || link.get("udp-over-tcp") == "true";
+    flag(&mut m, "udp-over-tcp", uot);
+    // `名称;键=值;…`。没带参数的插件和上游一样当没写
+    if let Some((plugin, args)) = link.get("plugin").split_once(';') {
+        let arg = |key: &str| {
+            let mut pairs = args.split(';').filter_map(|kv| kv.split_once('='));
+            pairs.find(|(k, _)| *k == key).map_or("", |(_, v)| v)
+        };
+        let either = |a, b| Some(arg(a)).filter(|v| !v.is_empty()).unwrap_or(arg(b));
+        let mut opts = Mapping::new();
+        if plugin.contains("obfs") {
+            set(&mut m, "plugin", "obfs");
+            put(&mut opts, "mode", arg("obfs"));
+            put(&mut opts, "host", arg("obfs-host"));
+        } else if plugin.contains("v2ray-plugin") {
+            set(&mut m, "plugin", "v2ray-plugin");
+            put(&mut opts, "mode", either("mode", "obfs"));
+            put(&mut opts, "host", either("host", "obfs-host"));
+            put(&mut opts, "path", arg("path"));
+            // 上游看整串里有没有 `tls` 三个字，域名里带它也算；这里只认单独的那一项
+            let tls = args.split(';').any(|a| a == "tls" || a == "tls=true");
+            flag(&mut opts, "tls", tls);
+        }
+        nest(&mut m, "plugin-opts", opts);
+    }
+    Some((link.name, m))
+}
+
+fn trojan(rest: &str) -> Option<(String, Mapping)> {
+    let link = split(rest)?;
+    // 整个用户部分就是密码：没转义的冒号也算在内（上游只取冒号前面）
+    let password = percent_decode(&link.user);
+    if password.is_empty() {
+        return None;
+    }
+    let mut m = base("trojan", &link.host, link.port()?);
+    set(&mut m, "password", password);
+    set(&mut m, "udp", true);
+    put(&mut m, "sni", link.get("sni"));
+    list(&mut m, "alpn", link.get("alpn"));
+    flag(
+        &mut m,
+        "skip-cert-verify",
+        truthy(link.get("allowInsecure")),
+    );
+    let network = link.get("type").to_ascii_lowercase();
+    put(&mut m, "network", &network);
+    match network.as_str() {
+        "ws" | "httpupgrade" => {
+            let opts = ws_opts(&mut m, &network, link.get("path"), link.get("host"));
+            nest(&mut m, "ws-opts", opts);
+        }
+        "grpc" => {
+            let mut opts = Mapping::new();
+            put(&mut opts, "grpc-service-name", link.get("serviceName"));
+            nest(&mut m, "grpc-opts", opts);
+        }
+        _ => {}
+    }
+    let fp = Some(link.get("fp")).filter(|v| !v.is_empty());
+    set(&mut m, "client-fingerprint", fp.unwrap_or("chrome"));
+    put(&mut m, "fingerprint", link.get("pcs"));
+    Some((link.name, m))
+}
+
+/// `ws-opts`。httpupgrade 在内核里也是 ws，另加一个开关
+fn ws_opts(m: &mut Mapping, network: &str, path: &str, host: &str) -> Mapping {
+    let (mut opts, mut headers) = (Mapping::new(), Mapping::new());
+    put(&mut opts, "path", path);
+    put(&mut headers, "Host", host);
+    nest(&mut opts, "headers", headers);
+    if network == "httpupgrade" {
+        set(m, "network", "ws");
+        set(&mut opts, "v2ray-http-upgrade", true);
+    }
+    opts
+}
+
+/// ws 早发数据
+fn early_data(opts: &mut Mapping, network: &str, ed: Option<u32>, eh: &str) {
+    match ed {
+        Some(ed) if network == "ws" => {
+            set(opts, "max-early-data", ed);
+            set(opts, "early-data-header-name", "Sec-WebSocket-Protocol");
+        }
+        Some(_) => set(opts, "v2ray-http-upgrade-fast-open", true),
+        None => {}
+    }
+    put(opts, "early-data-header-name", eh);
+}
+
+/// vless、vmess 的链接写法（Xray 的分享格式，`XTLS/Xray-core` 讨论 716）
+fn xray(kind: &str, rest: &str) -> Option<(String, Mapping)> {
+    let link = split(rest)?;
+    let uuid = percent_decode(link.user.split(':').next()?);
+    if uuid.is_empty() {
+        return None;
+    }
+    let mut m = base(kind, &link.host, link.port()?);
+    set(&mut m, "uuid", uuid);
+    set(&mut m, "udp", true);
+    let security = link.get("security").to_ascii_lowercase();
+    if security.ends_with("tls") || security == "reality" {
+        set(&mut m, "tls", true);
+        let fp = Some(link.get("fp")).filter(|v| !v.is_empty());
+        set(&mut m, "client-fingerprint", fp.unwrap_or("chrome"));
+        list(&mut m, "alpn", link.get("alpn"));
+        put(&mut m, "fingerprint", link.get("pcs"));
+    }
+    put(&mut m, "servername", link.get("sni"));
+    if !link.get("pbk").is_empty() {
+        let mut reality = Mapping::new();
+        set(&mut reality, "public-key", link.get("pbk"));
+        put(&mut reality, "short-id", link.get("sid"));
+        let pq = link.get("support-x25519mlkem768");
+        flag(&mut reality, "support-x25519mlkem768", truthy(pq));
+        set(&mut m, "reality-opts", reality);
+    }
+    match link.get("packetEncoding") {
+        "none" => {}
+        "packet" => set(&mut m, "packet-addr", true),
+        _ => set(&mut m, "xudp", true),
+    }
+    let mut network = link.get("type").to_ascii_lowercase();
+    if network.is_empty() {
+        network = "tcp".into();
+    }
+    if network == "tcp" && link.get("headerType").eq_ignore_ascii_case("http") {
+        network = "http".into();
+    } else if network == "http" {
+        network = "h2".into();
+    }
+    set(&mut m, "network", network.as_str());
+    let (path, host) = (link.get("path"), link.get("host"));
+    let or_root = if path.is_empty() { "/" } else { path };
+    let mut opts = Mapping::new();
+    let key = match network.as_str() {
+        "http" => {
+            put(&mut opts, "method", link.get("method"));
+            single(&mut opts, "path", or_root);
+            let mut headers = Mapping::new();
+            single(&mut headers, "Host", host);
+            nest(&mut opts, "headers", headers);
+            "http-opts"
+        }
+        "h2" => {
+            set(&mut opts, "path", or_root);
+            single(&mut opts, "host", host);
+            "h2-opts"
+        }
+        "ws" | "httpupgrade" => {
+            opts = ws_opts(&mut m, &network, path, host);
+            let ed = match link.get("ed") {
+                "" => None,
+                ed => Some(ed.parse().ok()?),
+            };
+            early_data(&mut opts, &network, ed, link.get("eh"));
+            "ws-opts"
+        }
+        "grpc" => {
+            put(&mut opts, "grpc-service-name", link.get("serviceName"));
+            "grpc-opts"
+        }
+        // ponytail: `extra` 里那一大串调优参数没转（上游 `parseXHTTPExtra`），靠它才能连的节点用不了；要时照着补
+        "xhttp" => {
+            put(&mut opts, "path", path);
+            put(&mut opts, "host", host);
+            put(&mut opts, "mode", link.get("mode"));
+            "xhttp-opts"
+        }
+        _ => "",
+    };
+    nest(&mut m, key, opts);
+    if kind == "vless" {
+        put(&mut m, "flow", &link.get("flow").to_ascii_lowercase());
+        put(&mut m, "encryption", link.get("encryption"));
+    } else {
+        set(&mut m, "alterId", 0);
+        let cipher = Some(link.get("encryption")).filter(|v| !v.is_empty());
+        set(&mut m, "cipher", cipher.unwrap_or("auto"));
+    }
+    Some((link.name, m))
+}
+
+/// 两种写法：和 vless 一样的链接，或 v2rayN 的 base64 JSON
+fn vmess(rest: &str) -> Option<(String, Mapping)> {
+    // base64 里没有 `@`
+    if rest.contains('@') {
+        return xray("vmess", rest);
+    }
+    let (body, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let json = b64_decode(body.trim_end_matches('/'))?;
+    let v: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    // 端口、aid 有的面板写数字，有的写字符串
+    let get = |key: &str| match &v[key] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    let (server, uuid) = (get("add"), get("id"));
+    if server.is_empty() || uuid.is_empty() {
+        return None;
+    }
+    let mut m = base("vmess", &server, number(&get("port"))?);
+    set(&mut m, "uuid", uuid);
+    set(&mut m, "udp", true);
+    set(&mut m, "xudp", true);
+    set(&mut m, "alterId", get("aid").parse::<u16>().unwrap_or(0));
+    let cipher = Some(get("scy")).filter(|c| !c.is_empty());
+    set(&mut m, "cipher", cipher.unwrap_or_else(|| "auto".into()));
+    if v["tls"].is_string() {
+        flag(
+            &mut m,
+            "tls",
+            get("tls").to_ascii_lowercase().ends_with("tls"),
+        );
+        list(&mut m, "alpn", &get("alpn"));
+    }
+    put(&mut m, "servername", &get("sni"));
+    let mut network = get("net").to_ascii_lowercase();
+    if get("type") == "http" {
+        network = "http".into();
+    } else if network == "http" {
+        network = "h2".into();
+    }
+    put(&mut m, "network", &network);
+    let (path, host) = (get("path"), get("host"));
+    let or_root = if path.is_empty() { "/" } else { &path };
+    let mut opts = Mapping::new();
+    let key = match network.as_str() {
+        "http" => {
+            single(&mut opts, "path", or_root);
+            let mut headers = Mapping::new();
+            single(&mut headers, "Host", &host);
+            nest(&mut opts, "headers", headers);
+            "http-opts"
+        }
+        "h2" => {
+            set(&mut opts, "path", or_root);
+            single(&mut opts, "host", &host);
+            "h2-opts"
+        }
+        "ws" | "httpupgrade" => {
+            // 早发数据的设置带在路径里，`ed` 拿出来后从路径里去掉
+            let (file, query) = or_root.split_once('?').unwrap_or((or_root, ""));
+            let mut ed = None;
+            let kept: Vec<_> = query
+                .split('&')
+                .filter(
+                    |kv| match kv.strip_prefix("ed=").and_then(|v| v.parse().ok()) {
+                        Some(n) => {
+                            ed = Some(n);
+                            false
+                        }
+                        None => !kv.is_empty(),
+                    },
+                )
+                .collect();
+            let path = match (ed, kept.is_empty()) {
+                (None, _) => or_root.to_string(),
+                (_, true) => file.to_string(),
+                (_, false) => format!("{file}?{}", kept.join("&")),
+            };
+            opts = ws_opts(&mut m, &network, &path, &host);
+            let eh = query.split('&').find_map(|kv| kv.strip_prefix("eh="));
+            early_data(&mut opts, &network, ed, &percent_decode(eh.unwrap_or("")));
+            "ws-opts"
+        }
+        "grpc" => {
+            put(&mut opts, "grpc-service-name", &path);
+            "grpc-opts"
+        }
+        _ => "",
+    };
+    nest(&mut m, key, opts);
+    let name = Some(get("ps")).filter(|n| !n.is_empty());
+    Some((name.unwrap_or_else(|| percent_decode(fragment)), m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::windows::b64;
+    use serde_yaml_ng::Value;
+
+    const UUID: &str = "11111111-2222-3333-4444-555555555555";
+    /// reality 的公钥要是 32 字节的 base64url，内核才认
+    const PBK: &str = "SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc";
+
+    /// 一种写法一条：链接，和转出来的整个节点
+    fn cases() -> Vec<(String, String)> {
+        let ss = |rest: &str| format!("ss://{}@{rest}", b64(b"aes-128-gcm:pw"));
+        let node = |name: &str, server: &str, port: u16, rest: &str| {
+            format!(
+                "{{name: {name}, type: ss, server: {server}, port: {port}, cipher: aes-128-gcm, password: pw, udp: true{rest}}}"
+            )
+        };
+        let pcs = "ab".repeat(32);
+        let vless = |q: &str| format!("vless://{UUID}@a.example:443?{q}");
+        let vless_node = |name: &str, rest: &str| {
+            format!(
+                "{{name: {name}, type: vless, server: a.example, port: 443, uuid: {UUID}, udp: true, {rest}}}"
+            )
+        };
+        let vmess = |json: &str| format!("vmess://{}", b64(json.replace("ID", UUID).as_bytes()));
+        let vmess_node = |name: &str, port: u16, rest: &str| {
+            format!(
+                "{{name: '{name}', type: vmess, server: a.example, port: {port}, uuid: {UUID}, udp: true, xudp: true, {rest}}}"
+            )
+        };
+        let tls = "tls: true, client-fingerprint: chrome";
+        vec![
+            // ss：用户部分 base64、明文、整段 base64；插件、IPv6、名称
+            (ss("a.example:8388#ss1"), node("ss1", "a.example", 8388, "")),
+            (
+                "ss://2022-blake3-aes-128-gcm:MTIzNDU2Nzg5MDEyMzQ1Ng%3D%3D@a.example:8388#ss2".into(),
+                "{name: ss2, type: ss, server: a.example, port: 8388, cipher: 2022-blake3-aes-128-gcm, password: 'MTIzNDU2Nzg5MDEyMzQ1Ng==', udp: true}".into(),
+            ),
+            // 这条带补位的 `=`：上游只认不带的，这里两种都收
+            (
+                format!("ss://{}#ss3", b64(b"chacha20-ietf-poly1305:p@w@a.example:8389")),
+                "{name: ss3, type: ss, server: a.example, port: 8389, cipher: chacha20-ietf-poly1305, password: 'p@w', udp: true}".into(),
+            ),
+            (
+                ss("a.example:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dh.example&uot=1#obfs"),
+                node("obfs", "a.example", 8388, ", udp-over-tcp: true, plugin: obfs, plugin-opts: {mode: http, host: h.example}"),
+            ),
+            (
+                ss("a.example:443?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dh.example%3Bpath%3D%2Fws%3Btls&udp-over-tcp=true#v2"),
+                node("v2", "a.example", 443, ", udp-over-tcp: true, plugin: v2ray-plugin, plugin-opts: {mode: websocket, host: h.example, path: /ws, tls: true}"),
+            ),
+            (ss("[2001:db8::1]:8388#%E9%A6%99"), node("香", "'2001:db8::1'", 8388, "")),
+            (ss("a.example:8390").replace("ss://", "SS://"), node("'a.example:8390'", "a.example", 8390, "")),
+            // trojan。ws 的 `Host` 上游没带，链接里给了就该带上
+            (
+                format!("trojan://p%40w%3A1@a.example:443?sni=s.example&alpn=h2%2Chttp%2F1.1&allowInsecure=1&type=ws&path=%2Fws&host=h.example&fp=firefox&pcs={pcs}#tj"),
+                format!("{{name: tj, type: trojan, server: a.example, port: 443, password: 'p@w:1', udp: true, sni: s.example, alpn: [h2, http/1.1], skip-cert-verify: true, network: ws, ws-opts: {{path: /ws, headers: {{Host: h.example}}}}, client-fingerprint: firefox, fingerprint: {pcs}}}"),
+            ),
+            (
+                "trojan://007@a.example:443?type=grpc&serviceName=svc#tj-grpc".into(),
+                "{name: tj-grpc, type: trojan, server: a.example, port: 443, password: '007', udp: true, network: grpc, grpc-opts: {grpc-service-name: svc}, client-fingerprint: chrome}".into(),
+            ),
+            (
+                "trojan://pw@a.example:443/?type=httpupgrade&path=%2Fup#tj-up".into(),
+                "{name: tj-up, type: trojan, server: a.example, port: 443, password: pw, udp: true, network: ws, ws-opts: {path: /up, v2ray-http-upgrade: true}, client-fingerprint: chrome}".into(),
+            ),
+            // vless
+            (
+                vless(&format!("security=reality&sni=s.example&pbk={PBK}&sid=0123abcd&flow=XTLS-RPRX-VISION&encryption=none&type=tcp&fp=safari#reality")),
+                vless_node("reality", &format!("tls: true, client-fingerprint: safari, servername: s.example, reality-opts: {{public-key: {PBK}, short-id: 0123abcd}}, xudp: true, network: tcp, flow: xtls-rprx-vision, encryption: none")),
+            ),
+            (
+                vless("security=tls&type=ws&path=%2Fws&host=h.example&ed=2048&packetEncoding=packet&alpn=h2#ws"),
+                vless_node("ws", &format!("{tls}, alpn: [h2], packet-addr: true, network: ws, ws-opts: {{path: /ws, headers: {{Host: h.example}}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}")),
+            ),
+            (
+                vless("type=httpupgrade&ed=1&eh=X-Early#up"),
+                vless_node("up", "xudp: true, network: ws, ws-opts: {v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true, early-data-header-name: X-Early}"),
+            ),
+            (
+                vless("type=tcp&headerType=http&host=h.example&path=%2Fp&method=GET#obfs-http"),
+                vless_node("obfs-http", "xudp: true, network: http, http-opts: {method: GET, path: [/p], headers: {Host: [h.example]}}"),
+            ),
+            (
+                vless("security=tls&type=http&host=h.example#h2"),
+                vless_node("h2", &format!("{tls}, xudp: true, network: h2, h2-opts: {{path: /, host: [h.example]}}")),
+            ),
+            (
+                vless("security=tls&type=grpc&serviceName=gs&packetEncoding=none#grpc"),
+                vless_node("grpc", &format!("{tls}, network: grpc, grpc-opts: {{grpc-service-name: gs}}")),
+            ),
+            (
+                vless("security=tls&type=xhttp&path=%2Fx&host=h.example&mode=auto#xhttp"),
+                vless_node("xhttp", &format!("{tls}, xudp: true, network: xhttp, xhttp-opts: {{path: /x, host: h.example, mode: auto}}")),
+            ),
+            // vmess：链接写法
+            (
+                format!("vmess://{UUID}@a.example:443?security=tls&type=ws&path=%2Fv&host=h.example&encryption=zero#vm-url"),
+                format!("{{name: vm-url, type: vmess, server: a.example, port: 443, uuid: {UUID}, udp: true, {tls}, xudp: true, network: ws, ws-opts: {{path: /v, headers: {{Host: h.example}}}}, alterId: 0, cipher: zero}}"),
+            ),
+            // vmess：base64 的 JSON，端口、aid 是字符串或数字
+            (
+                vmess(r#"{"v":"2","ps":"vm","add":"a.example","port":"443","id":"ID","aid":"0","scy":"auto","net":"ws","type":"none","host":"h.example","path":"/ws?ed=2048","tls":"tls","sni":"s.example","alpn":"h2"}"#),
+                vmess_node("vm", 443, "alterId: 0, cipher: auto, tls: true, alpn: [h2], servername: s.example, network: ws, ws-opts: {path: /ws, headers: {Host: h.example}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}"),
+            ),
+            (
+                vmess(r#"{"ps":"vm-http","add":"a.example","port":80,"id":"ID","aid":1,"scy":"aes-128-gcm","net":"tcp","type":"http","host":"h.example","path":"/p","tls":""}"#),
+                vmess_node("vm-http", 80, "alterId: 1, cipher: aes-128-gcm, network: http, http-opts: {path: [/p], headers: {Host: [h.example]}}"),
+            ),
+            (
+                vmess(r#"{"ps":"vm-h2","add":"a.example","port":443,"id":"ID","net":"http","host":"h.example","tls":"tls"}"#),
+                vmess_node("vm-h2", 443, "alterId: 0, cipher: auto, tls: true, network: h2, h2-opts: {path: /, host: [h.example]}"),
+            ),
+            (
+                vmess(r#"{"ps":"vm-grpc","add":"a.example","port":443,"id":"ID","net":"grpc","path":"gs","tls":"tls"}"#),
+                vmess_node("vm-grpc", 443, "alterId: 0, cipher: auto, tls: true, network: grpc, grpc-opts: {grpc-service-name: gs}"),
+            ),
+            // 没有 `ps`：上游整条丢掉，这里用“主机:端口”
+            (
+                vmess(r#"{"add":"a.example","port":8443,"id":"ID","net":"httpupgrade","path":"/u?ed=1&x=2"}"#),
+                vmess_node("a.example:8443", 8443, "alterId: 0, cipher: auto, network: ws, ws-opts: {path: '/u?x=2', v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true}"),
+            ),
+        ]
+    }
+
+    fn yaml(text: &str) -> Value {
+        serde_yaml_ng::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn converts_common_links() {
+        for (link, want) in cases() {
+            let c = convert(&link).unwrap_or_else(|e| panic!("{want}: {e}"));
+            assert_eq!(
+                (yaml(&c.yaml)["proxies"][0].clone(), c.skipped),
+                (yaml(&want), 0)
+            );
+        }
+    }
+
+    #[test]
+    fn lists() {
+        let one = |name: &str| format!("ss://{}@a.example:8388#{name}", b64(b"aes-128-gcm:pw"));
+        let list = format!(
+            "STATUS=剩余流量 1G\r\n{}\r\n{}\r\n\r\n{}\r\nmierus://u:p@a.example?port=1&protocol=TCP\r\n",
+            one("%E5%90%8D"),
+            one("%E5%90%8D"),
+            one("PROXY")
+        );
+        let encoded = b64(list.as_bytes());
+        // 明文、base64、按 76 个字换行的 base64、带 BOM
+        let wrapped: Vec<_> = encoded
+            .as_bytes()
+            .chunks(76)
+            .map(String::from_utf8_lossy)
+            .collect();
+        for body in [
+            list.clone(),
+            encoded.clone(),
+            wrapped.join("\n"),
+            format!("\u{feff}{list}"),
+        ] {
+            let c = convert(&text(&body).unwrap()).unwrap();
+            assert_eq!(c.skipped, 1);
+            let v = yaml(&c.yaml);
+            let names: Vec<_> = v["proxies"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|p| p["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["名", "名 2", "PROXY 2"]);
+            assert_eq!(
+                v["proxy-groups"],
+                yaml(
+                    "[{name: PROXY, type: select, proxies: [AUTO, 名, 名 2, PROXY 2]}, {name: AUTO, type: url-test, proxies: [名, 名 2, PROXY 2], url: 'https://www.gstatic.com/generate_204', interval: 300}]"
+                )
+            );
+            assert_eq!(
+                v["rules"],
+                yaml(
+                    "['GEOIP,LAN,DIRECT,no-resolve', 'GEOSITE,cn,DIRECT', 'GEOIP,CN,DIRECT', 'MATCH,PROXY']"
+                )
+            );
+        }
+        // 一条都认不出：报错里不带链接的内容
+        let e = convert("mierus://u:SECRET@a.example?port=1&protocol=TCP\nss://SECRET\ntrojan://SECRET@a.example").err().unwrap();
+        assert!(!e.contains("SECRET") && !e.contains("a.example"), "{e}");
+        for other in [
+            "proxies: []",
+            "https://x/sub",
+            "http://x/sub",
+            "/a/b",
+            "<html>",
+            "",
+        ] {
+            assert!(text(other).is_none(), "{other}");
+        }
+    }
+
+    /// 上面全部节点转出来的配置，按应用里走的路生成后过真内核的自检
+    #[test]
+    fn kernel_accepts_it() {
+        use crate::kernel::{Flavor, check};
+        let bin = std::env::var_os("CANTABOX_MIHOMO")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/mihomo")
+            });
+        if !bin.exists() {
+            return eprintln!("跳过：找不到 mihomo（设置 CANTABOX_MIHOMO）");
+        }
+        let links: Vec<_> = cases().into_iter().map(|(link, _)| link).collect();
+        let c = convert(&links.join("\n")).unwrap();
+        assert_eq!(c.skipped, 0);
+        let built =
+            crate::config::build(&c.yaml, &Default::default(), &Default::default()).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        // 规则要读地理数据，缺了内核会联网去下
+        use crate::update::geo::testing::{files, install};
+        install(d.path(), &files("a.example"));
+        let file = d.path().join("c.yaml");
+        std::fs::write(&file, built).unwrap();
+        check(Flavor::Mihomo, &bin, d.path(), &file).unwrap();
+    }
+}
