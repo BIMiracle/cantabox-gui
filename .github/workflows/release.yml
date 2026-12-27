@@ -41,7 +41,7 @@ jobs:
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "标签 $GITHUB_REF_NAME 与版本 $version 不一致" >&2; exit 1; }
       - name: Linux 依赖
         if: matrix.family == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev xvfb xauth dbus dbus-x11
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-x11-0 xvfb xauth dbus dbus-x11
       - name: NSIS 与 jq
         if: matrix.family == 'windows'
         run: |

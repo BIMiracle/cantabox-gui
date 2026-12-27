@@ -128,6 +128,9 @@ refuse systemctl is-active cantabox-gui.service
 [ ! -e "$lib" ]
 
 echo "== AppImage"
+# 收录站和精简系统上没装这两个库，AppImage 得自带（deb 靠 Depends，上面测过了）。
+# CI 的机器上装着，不卸掉测不出缺库
+sudo dpkg --remove --force-depends libxkbcommon-x11-0 libxcb-xkb1
 chmod +x "$appimage"
 (cd "$tmp" && "$OLDPWD/$appimage" --appimage-extract >/dev/null)
 check_kernels "$tmp/squashfs-root$lib"

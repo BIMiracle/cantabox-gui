@@ -1,6 +1,6 @@
 #!/bin/bash
 # 打 Linux 安装包：scripts/package-linux.sh [x64|arm64]（缺省本机架构），产物是 dist/ 里的 deb 与 AppImage。
-# 只能在 Linux 上跑；要 jq、dpkg-deb
+# 只能在 Linux 上跑；要 jq、dpkg-deb、libxkbcommon-x11-0（装进 AppImage）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -34,6 +34,15 @@ chmod -R u+rwX,go+rX,go-w "$root"
 # AppImage 与 deb 用同一棵树
 appdir=$tmp/AppDir
 cp -a "$root" "$appdir"
+# deb 靠 Depends 装库，AppImage 不行：libxkbcommon-x11 不是每个系统都有，没有就一启动就崩。
+# 连 libxkbcommon 一起带：两个要同一版本。程序从旁边的 lib/ 找（build.rs）
+mkdir "$appdir/usr/lib/cantabox-gui/lib"
+for so in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+  cp -L "/usr/lib/$ai_arch-linux-gnu/$so" "$appdir/usr/lib/cantabox-gui/lib/"
+done
+cp -L /usr/share/doc/libxkbcommon0/copyright "$appdir/usr/share/doc/cantabox-gui/libxkbcommon.copyright"
+cp -L /usr/share/doc/libxcb-xkb1/copyright "$appdir/usr/share/doc/cantabox-gui/libxcb.copyright"
+chmod -R u+rwX,go+rX,go-w "$appdir"
 ln -s usr/lib/cantabox-gui/cantabox-gui "$appdir/AppRun"
 cp packaging/linux/cantabox-gui.desktop "$appdir/"
 cp assets/app-icon-256.png "$appdir/cantabox-gui.png"
