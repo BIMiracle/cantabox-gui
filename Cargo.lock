@@ -677,6 +677,7 @@ dependencies = [
  "serde_yaml_ng",
  "slint",
  "slint-build",
+ "sys-locale",
  "tempfile",
  "ureq",
  "widestring",

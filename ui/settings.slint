@@ -389,10 +389,11 @@ export component SettingsPage inherits VerticalLayout {
                             Divider { }
                             SettingRow {
                                 title: @tr("语言 / Language");
-                                focused: zh.focused || en.focused;
+                                focused: follow.focused || zh.focused || en.focused;
                                 reveal(y, h) => { root.show(y, h); }
                                 Segmented {
-                                    zh := Segment { text: "中文"; current: Bridge.lang != "en"; picked => { Bridge.set-lang("zh"); } }
+                                    follow := Segment { text: @tr("跟随系统"); current: Bridge.lang == "system"; picked => { Bridge.set-lang("system"); } }
+                                    zh := Segment { text: "中文"; current: Bridge.lang == "zh"; picked => { Bridge.set-lang("zh"); } }
                                     en := Segment { text: "English"; current: Bridge.lang == "en"; picked => { Bridge.set-lang("en"); } }
                                 }
                             }

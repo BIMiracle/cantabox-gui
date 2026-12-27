@@ -49,7 +49,7 @@ pub struct Settings {
     pub scripts: Option<Vec<ScriptMeta>>,
     /// 界面外观，见 `THEMES`
     pub theme: String,
-    /// 界面语言："zh" | "en"
+    /// 界面语言，见 `LANGS`
     pub lang: String,
     /// 测速地址；空 = 缺省的 gstatic `generate_204`
     pub test_url: String,
@@ -147,6 +147,8 @@ pub fn check_bypass(list: &[String]) -> Result<(), String> {
 
 /// 界面外观。`system` = 跟随系统，问不出系统的就是暗色
 pub const THEMES: [&str; 3] = ["dark", "light", "system"];
+/// 界面语言。`system` = 中文系统用中文，其他用英文
+pub const LANGS: [&str; 3] = ["system", "zh", "en"];
 pub const NODE_SORTS: [&str; 3] = ["default", "delay", "name"];
 pub const AUTO_TESTS: [u32; 5] = [0, 5, 15, 30, 60];
 pub const BACKUP_EVERY: [u32; 6] = [0, 6, 12, 24, 72, 168];
@@ -164,7 +166,7 @@ impl Default for Settings {
             script: false,
             scripts: None,
             theme: "dark".into(),
-            lang: "zh".into(),
+            lang: "system".into(),
             test_url: String::new(),
             silent_start: false,
             hotkeys: BTreeMap::new(),
@@ -780,13 +782,16 @@ mod tests {
         assert!(!def.tun && r.tun);
         assert_eq!(
             (def.theme.as_str(), def.lang.as_str(), def.test_url.as_str()),
-            ("dark", "zh", "")
+            ("dark", "system", "")
         );
         // 旧版本写的设置文件没有 tun 键
         std::fs::write(d.path().join("settings.json"), r#"{"mixed_port": 7001}"#).unwrap();
         let old = s.load_settings();
         assert_eq!((old.mixed_port, old.tun), (7001, false));
-        assert_eq!((old.theme.as_str(), old.lang.as_str()), ("dark", "zh"));
+        assert_eq!((old.theme.as_str(), old.lang.as_str()), ("dark", "system"));
+        // 以前存下的语言不动
+        std::fs::write(d.path().join("settings.json"), r#"{"lang": "zh"}"#).unwrap();
+        assert_eq!(s.load_settings().lang, "zh");
         assert!(old.close_on_switch, "缺省是开的，不能跟着 bool 的缺省值");
         assert!(!old.allow_lan && !old.proxy_guard && old.proxy_bypass.is_empty());
         assert!(!old.tray_speed);

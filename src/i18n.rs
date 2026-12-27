@@ -1,13 +1,29 @@
-//! 界面语言（4c 设计 §5）。只有中、英两种，进程内一个开关。
+//! 界面语言（4c 设计 §5）。只有中、英两种，进程内一个开关；设置里还能选跟随系统。
 //! `.slint` 里的文字另用打包的 `.po`；内核原样输出和只打到 stderr 的信息不翻。
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 static EN: AtomicBool = AtomicBool::new(false);
 
-/// `"en"` 是英文，别的值都当中文
+/// 设置里的 `lang`（`store::LANGS`）是不是英文。`system`：中文系统是中文，其他（含问不出来的）是英文
+fn english(lang: &str, system: Option<&str>) -> bool {
+    match lang {
+        "system" => !system.is_some_and(|s| s.starts_with("zh")),
+        _ => lang == "en",
+    }
+}
+
+fn system_locale() -> Option<String> {
+    // 单测并行断言中文：不能跟着跑测试的机器走
+    if cfg!(test) {
+        return Some("zh-CN".into());
+    }
+    sys_locale::get_locale()
+}
+
 pub fn set(lang: &str) {
-    EN.store(lang == "en", Relaxed);
+    let system = (lang == "system").then(system_locale).flatten();
+    EN.store(english(lang, system.as_deref()), Relaxed);
 }
 
 pub fn en() -> bool {
@@ -202,6 +218,21 @@ mod tests {
             trf!("{} 个，{n} 次", "{} items, {n} times", 2),
             "2 个，1 次"
         );
+    }
+
+    #[test]
+    fn english_cases() {
+        for (lang, system, en) in [
+            ("zh", Some("en-US"), false),
+            ("en", Some("zh-CN"), true),
+            ("system", Some("zh-Hans-CN"), false),
+            ("system", Some("zh_TW"), false),
+            ("system", Some("en-US"), true),
+            ("system", Some("ja-JP"), true),
+            ("system", None, true),
+        ] {
+            assert_eq!(english(lang, system), en, "{lang} {system:?}");
+        }
     }
 
     /// 有这些模板时怎么翻。第三项：是不是格式串
