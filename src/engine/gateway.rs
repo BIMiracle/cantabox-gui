@@ -631,6 +631,7 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
 
     /// 应用内升级时托盘退出：旁路由不能断，内核和阻断规则留给新版接管。停内核、发 `Stop` 都会撤规则，本来就开着
     /// 转发的机器上设备就直连了
+    #[cfg(unix)]
     #[test]
     fn quitting_to_upgrade_keeps_the_side_router() {
         let Some(t) = t_gw() else { return };
