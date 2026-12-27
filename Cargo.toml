@@ -1,6 +1,6 @@
 [package]
 name = "cantabox-gui"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -21,6 +21,8 @@ serde_yaml_ng = "0.10.0"
 # unstable-winit-030：录热键要物理键位（Slint 只给逻辑字符）。它可能随小版本变，所以用 ~
 # unstable-fontique-012：Windows 上要自己指定中文备用字体（见 `platform::HAN_FONTS`）。同样会随小版本变
 slint = { version = "~1.19.1", features = ["raw-window-handle-06", "unstable-winit-030", "unstable-fontique-012"] }
+# 问系统首选语言；Slint 本来就带着它
+sys-locale = "0.3"
 ureq = "3.6.0"
 
 [build-dependencies]

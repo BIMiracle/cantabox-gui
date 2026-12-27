@@ -10,9 +10,11 @@ import { RulesPage } from "rules.slint";
 import { LogsPage } from "logs.slint";
 import { SettingsPage } from "settings.slint";
 import { ConfigPage } from "configview.slint";
+import { TunnelsPage } from "tunnels.slint";
 import { TestPage } from "testpage.slint";
 import { SetsPage } from "sets.slint";
 import { NoticeBar } from "notice.slint";
+import { UpdateDialog, VersionLine } from "updatedialog.slint";
 import { TrayState } from "tray.slint";
 
 /// 自带控件（输入框、下拉框）跟着主题走。用绑定而不是在 `changed` 里赋值：和自绘的颜色在同一帧里变
@@ -36,6 +38,9 @@ export component MainWindow inherits Window {
     property <bool> show-config;
     /// 从最终配置返回：焦点放回“查看”
     property <bool> from-config;
+    /// 设置页里打开了流量隧道；从那里返回：焦点放回“管理”
+    property <bool> show-tunnels;
+    property <bool> from-tunnels;
     /// 代理页、规则页里打开了节点集、规则集；从那里返回
     property <bool> show-sets;
     property <bool> from-sets;
@@ -45,6 +50,8 @@ export component MainWindow inherits Window {
         if (root.show-config) { Bridge.close-config(); }
         root.show-config = false;
         root.from-config = false;
+        root.show-tunnels = false;
+        root.from-tunnels = false;
         root.show-sets = false;
         root.from-sets = false;
         // 地址只是看了一眼的，草稿留着也不留它；改过的留着改的，原来那个不留
@@ -222,6 +229,7 @@ export component MainWindow inherits Window {
                     padding-left: 10px;
                     Muted { text: @tr("兼容模式 · {}", Bridge.compat); overflow: elide; }
                 }
+                VersionLine { }
             }
         }
         Rectangle { width: 1px; background: Theme.line; }
@@ -285,11 +293,13 @@ export component MainWindow inherits Window {
             }
             if root.page == 5: LogsPage { vertical-stretch: 1; open-subs => { root.page = 2; } }
             if root.page == 6: TestPage { vertical-stretch: 1; }
-            if root.page == 7 && !root.show-config: SettingsPage {
+            if root.page == 7 && !root.show-config && !root.show-tunnels: SettingsPage {
                 vertical-stretch: 1;
                 from-config <=> root.from-config;
                 tab <=> root.settings-tab;
                 open-config => { root.show-config = true; }
+                from-tunnels <=> root.from-tunnels;
+                open-tunnels => { root.show-tunnels = true; }
             }
             if root.page == 7 && root.show-config: ConfigPage {
                 vertical-stretch: 1;
@@ -299,7 +309,37 @@ export component MainWindow inherits Window {
                     root.show-config = false;
                 }
             }
+            if root.page == 7 && root.show-tunnels: TunnelsPage {
+                vertical-stretch: 1;
+                back => {
+                    root.from-tunnels = true;
+                    root.show-tunnels = false;
+                }
+            }
             NoticeBar { }
+        }
+    }
+
+    // 弹窗用 PopupWindow：开着时 Tab 只在它里面走，碰不到背后的页面
+    update := PopupWindow {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        close-policy: PopupClosePolicy.no-auto-close;
+        UpdateDialog {
+            width: 100%;
+            height: 100%;
+            dismiss => { Bridge.update-open = false; }
+        }
+    }
+    property <bool> update-open: Bridge.update-open;
+    changed update-open => {
+        if (root.update-open) {
+            Bridge.update-seen = true;
+            update.show();
+        } else {
+            update.close();
         }
     }
 }

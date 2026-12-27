@@ -313,6 +313,7 @@ export component Select inherits Rectangle {
     in property <string> label;
     in property <[string]> model <=> box.model;
     in-out property <string> current-value <=> box.current-value;
+    in-out property <int> current-index <=> box.current-index;
     out property <bool> focused: box.has-focus;
     height: 32px;
     forward-focus: box;
@@ -456,6 +457,13 @@ export component IconButton inherits Rectangle {
         }
     }
     Tooltip { Tip { text: !root.enabled && root.reason != "" ? root.reason : root.label; } }
+}
+
+/// 订阅页、连接页一行右边的图标：没有字，画大些才认得清。两页共用，大小要一致
+export component RowIcon inherits IconButton {
+    icon-size: 20px;
+    width: 35px;
+    height: 35px;
 }
 
 /// `RowTools` 平时多宽，规则页的表头也要空出来

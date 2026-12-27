@@ -36,6 +36,8 @@ pub(super) struct Kernels {
     asked: usize,
     /// 原地更新：整个换掉会让键盘焦点丢失
     pub(super) rows: Rc<VecModel<crate::KernelRow>>,
+    /// 弹窗里的发布说明。也原地更新：下载时每半秒重画一次，整个换掉滚动位置就丢了
+    notes: Rc<VecModel<crate::NoteLine>>,
 }
 
 impl Kernels {
@@ -75,6 +77,15 @@ pub(super) fn render_kernels(b: &crate::Bridge<'_>) {
     // 换语言也走这里，状态文字跟着换
     let row = KERNELS
         .with_borrow(|k| model::app_row(k.app.as_ref(), k.upgrading, k.upgrade_error.as_deref()));
+    let notes = KERNELS.with_borrow(|k| {
+        let notes = match &k.app {
+            Some(Ok(AppCheck::Newer { notes, .. })) => model::note_lines(notes),
+            _ => Vec::new(),
+        };
+        sync(&k.notes, notes);
+        k.notes.clone()
+    });
+    b.set_app_notes(ModelRc::from(notes));
     let note = model::upgrade_note(std::env::consts::OS, &row.newer);
     b.set_upgrade_note(note.into());
     b.set_app_status(row.status.into());
@@ -88,6 +99,17 @@ pub(super) fn load_kernels(w: &slint::Weak<crate::MainWindow>, l: &Link) {
             return;
         };
         KERNELS.with_borrow_mut(|k| k.info = info);
+        render_kernels(&w.global::<crate::Bridge>());
+    });
+}
+
+/// 开窗时在后台查应用自己（托盘那边有缓存）。查不成不出声，手动查时看得到原因
+pub(super) fn check_app(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    ask(w, l, Req::CheckApp, |w, resp| {
+        let Ok(Resp::App(Ok(app))) = resp else {
+            return;
+        };
+        KERNELS.with_borrow_mut(|k| k.app = Some(Ok(app)));
         render_kernels(&w.global::<crate::Bridge>());
     });
 }
@@ -106,6 +128,9 @@ pub(super) fn check_updates(w: &slint::Weak<crate::MainWindow>, l: &Link) {
         let mut failed = None;
         match resp {
             Ok(Resp::Updates(checks, app)) => {
+                if matches!(app, Ok(AppCheck::Newer { .. })) {
+                    b.set_update_open(true);
+                }
                 KERNELS.with_borrow_mut(|k| {
                     k.checks = checks;
                     k.app = Some(app);
@@ -137,7 +162,8 @@ pub(super) fn show_updates(b: &crate::Bridge<'_>, st: &Status) {
                     });
                 }
             } else if k.app.is_none() && name == APP {
-                k.app = Some(Ok(AppCheck::Newer(version.clone())));
+                let (version, notes) = (version.clone(), String::new());
+                k.app = Some(Ok(AppCheck::Newer { version, notes }));
             }
         }
     });

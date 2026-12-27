@@ -5,7 +5,7 @@ import { Bridge, BackupRow } from "bridge.slint";
 
 /// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野。
 /// 有行内确认的，确认时让它 `armed`，`escaped` 里做“取消”做的事
-component SettingRow inherits Escape {
+export component SettingRow inherits Escape {
     armed: false;
     in property <string> title;
     in property <string> note;
@@ -297,6 +297,9 @@ export component SettingsPage inherits VerticalLayout {
     /// 从最终配置返回：焦点放回“查看”，用过即清
     in-out property <bool> from-config;
     callback open-config();
+    /// 从流量隧道返回：焦点放回“管理”
+    in-out property <bool> from-tunnels;
+    callback open-tunnels();
     /// 正在等卸载确认
     property <bool> confirming;
     /// 取消确认后焦点放回“卸载服务”
@@ -304,8 +307,6 @@ export component SettingsPage inherits VerticalLayout {
     /// 恢复确认或取消之后焦点放回“选择文件”
     property <bool> refocus-restore;
     /// 正在等升级确认；取消之后焦点放回“下载并安装”
-    property <bool> asking-upgrade;
-    property <bool> refocus-upgrade;
     /// 正在等确认移除 WebDAV；之后焦点放回：1 “移除”、2 “保存”
     property <bool> asking-dav;
     property <int> refocus-dav;
@@ -319,8 +320,6 @@ export component SettingsPage inherits VerticalLayout {
         self.confirming = false;
         self.refocus = false;
         self.refocus-restore = false;
-        self.asking-upgrade = false;
-        self.refocus-upgrade = false;
         self.asking-dav = false;
         self.refocus-dav = 0;
         scroll.content-y = 0px;
@@ -389,10 +388,11 @@ export component SettingsPage inherits VerticalLayout {
                             Divider { }
                             SettingRow {
                                 title: @tr("语言 / Language");
-                                focused: zh.focused || en.focused;
+                                focused: follow.focused || zh.focused || en.focused;
                                 reveal(y, h) => { root.show(y, h); }
                                 Segmented {
-                                    zh := Segment { text: "中文"; current: Bridge.lang != "en"; picked => { Bridge.set-lang("zh"); } }
+                                    follow := Segment { text: @tr("跟随系统"); current: Bridge.lang == "system"; picked => { Bridge.set-lang("system"); } }
+                                    zh := Segment { text: "中文"; current: Bridge.lang == "zh"; picked => { Bridge.set-lang("zh"); } }
                                     en := Segment { text: "English"; current: Bridge.lang == "en"; picked => { Bridge.set-lang("en"); } }
                                 }
                             }
@@ -567,6 +567,23 @@ export component SettingsPage inherits VerticalLayout {
                                             if (!Bridge.lan-busy) { lan-row.kept = lan-row.height; }
                                             Bridge.set-allow-lan(on);
                                         }
+                                    }
+                                }
+                            }
+                            Divider { }
+                            tunnel-row := SettingRow {
+                                title: @tr("流量隧道");
+                                note: @tr("把本机的一个端口原样转到指定的地址");
+                                reveal(y, h) => { root.show(y, h); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    AppButton {
+                                        height: 32px;
+                                        text: @tr("管理");
+                                        label: @tr("管理流量隧道");
+                                        init => { if (root.from-tunnels) { root.from-tunnels = false; self.focus(); } }
+                                        changed focused => { if (self.focused) { tunnel-row.show-self(); } }
+                                        clicked => { root.open-tunnels(); }
                                     }
                                 }
                             }
@@ -1156,7 +1173,7 @@ export component SettingsPage inherits VerticalLayout {
                             Divider { }
                             SettingRow {
                                 title: @tr("每天自动检查");
-                                note: @tr("只提示，不下载；关着时不会自己联网去查");
+                                note: @tr("后台每天查一次，只提示不下载；打开窗口时总会查");
                                 focused: auto-check.focused;
                                 reveal(y, h) => { root.show(y, h); }
                                 VerticalLayout {
@@ -1237,49 +1254,18 @@ export component SettingsPage inherits VerticalLayout {
                             }
                             Divider { }
                             cantabox := DownloadRow {
-                                property <bool> asking: root.asking-upgrade && Bridge.app-newer != "";
-                                armed: self.asking;
-                                escaped => { self.cancel(); }
-                                function cancel() { root.refocus-upgrade = true; root.asking-upgrade = false; }
                                 title: "CantaBox " + Bridge.app-version;
                                 what: "CantaBox";
                                 leave => { check.focus(); }
-                                usual: self.asking ? Bridge.upgrade-note : "GPL-3.0";
+                                usual: "GPL-3.0";
                                 error: Bridge.app-error;
                                 reveal(y, h) => { root.show(y, h); }
-                                if Bridge.app-status != "" && !cantabox.asking && !cantabox.loading: Muted { text: Bridge.app-status; vertical-alignment: center; }
-                                if Bridge.app-newer != "" && !cantabox.asking: AppButton {
+                                if Bridge.app-status != "" && !cantabox.loading: Muted { text: Bridge.app-status; vertical-alignment: center; }
+                                if Bridge.app-newer != "": AppButton {
                                     height: 32px;
-                                    text: @tr("打开下载页");
+                                    text: @tr("查看更新");
                                     changed focused => { if (self.focused) { cantabox.show-self(); } }
-                                    clicked => { Bridge.open-download(); }
-                                }
-                                if Bridge.app-newer != "" && Bridge.can-upgrade && !cantabox.asking: AppButton {
-                                    height: 32px;
-                                    text: @tr("下载并安装");
-                                    init => { if (root.refocus-upgrade) { root.refocus-upgrade = false; self.focus(); } }
-                                    changed focused => { if (self.focused) { cantabox.show-self(); } }
-                                    clicked => { cantabox.cover-from(self.absolute-position.x); root.asking-upgrade = true; }
-                                }
-                                if cantabox.asking: AppButton {
-                                    height: 32px;
-                                    text: @tr("确认安装");
-                                    changed focused => { if (self.focused) { cantabox.show-self(); } }
-                                    clicked => {
-                                        // 按钮会消失，焦点交给“检查更新”
-                                        check.focus();
-                                        root.asking-upgrade = false;
-                                        Bridge.upgrade();
-                                    }
-                                }
-                                if cantabox.asking: AppButton {
-                                    height: 32px;
-                                    text: @tr("取消");
-                                    label: @tr("取消安装新版本");
-                                    min-width: cantabox.cover;
-                                    init => { self.focus(); }
-                                    changed focused => { if (self.focused) { cantabox.show-self(); } }
-                                    clicked => { cantabox.cancel(); }
+                                    clicked => { Bridge.update-open = true; }
                                 }
                             }
                         }

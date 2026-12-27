@@ -1,0 +1,139 @@
+// 更新提醒和更新弹窗：侧栏最下面的版本号、呼吸灯，发布说明和安装
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Label, Muted, Pressable } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 呼吸灯：一组 SVG 帧轮着换，约每秒 7 帧。不用过渡动画：macOS 上每一帧都是整窗重画
+component Pulse inherits Rectangle {
+    width: 16px;
+    height: 16px;
+    in property <bool> breathing;
+    property <int> frame;
+    property <[image]> frames: [
+        @image-url("../assets/pulse/0.svg"),
+        @image-url("../assets/pulse/1.svg"),
+        @image-url("../assets/pulse/2.svg"),
+        @image-url("../assets/pulse/3.svg"),
+        @image-url("../assets/pulse/4.svg"),
+        @image-url("../assets/pulse/5.svg"),
+        @image-url("../assets/pulse/6.svg"),
+        @image-url("../assets/pulse/7.svg"),
+        @image-url("../assets/pulse/8.svg"),
+        @image-url("../assets/pulse/9.svg"),
+        @image-url("../assets/pulse/10.svg"),
+        @image-url("../assets/pulse/11.svg"),
+    ];
+    Timer {
+        interval: 140ms;
+        running: root.breathing;
+        triggered => { root.frame = Math.mod(root.frame + 1, root.frames.length); }
+    }
+    if root.breathing: Image { width: 100%; height: 100%; source: root.frames[root.frame]; colorize: Theme.primary; }
+    if !root.breathing: Rectangle { x: 4.5px; y: 4.5px; width: 7px; height: 7px; border-radius: 3.5px; background: Theme.primary; }
+}
+
+/// 侧栏最下面：当前版本号；有新版本时换成能点的提醒
+export component VersionLine inherits Rectangle {
+    height: 24px;
+    if Bridge.app-newer == "": Muted {
+        x: 10px;
+        height: 100%;
+        vertical-alignment: center;
+        text: "v" + Bridge.app-version;
+    }
+    if Bridge.app-newer != "": Pressable {
+        border-radius: Theme.radius;
+        background: Theme.raised.with-alpha(self.hover);
+        accessible-role: button;
+        accessible-label: @tr("有新版本 v{}", Bridge.app-newer);
+        accessible-action-default => { Bridge.update-open = true; }
+        activated => { Bridge.update-open = true; }
+        HorizontalLayout {
+            padding-left: 6px;
+            spacing: 6px;
+            alignment: start;
+            VerticalLayout {
+                alignment: center;
+                // 点开过就不再闪；系统里选了减弱动态效果时也不闪
+                Pulse { breathing: !Bridge.update-seen && !Bridge.calm; }
+            }
+            Text {
+                accessible-role: none;
+                text: @tr("有新版本 v{}", Bridge.app-newer);
+                color: Theme.primary;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+/// 盖住整个窗口的更新弹窗。装不装只看里面的按钮，弹窗本身就是确认
+export component UpdateDialog inherits Rectangle {
+    callback dismiss();
+    background: #00000099;
+    // 挡住点到后面的
+    TouchArea { }
+    Card {
+        width: min(520px, root.width - 48px);
+        height: min(460px, root.height - 48px);
+        keys := FocusScope {
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.dismiss();
+                    return accept;
+                }
+                return reject;
+            }
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Label { text: "CantaBox " + Bridge.app-newer; font-size: 18px; font-weight: 700; }
+                Muted { text: @tr("当前版本 v{}", Bridge.app-version); }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 6px;
+                        if Bridge.app-notes.length == 0: Muted { text: @tr("没有拿到发布说明，可以到下载页查看"); wrap: word-wrap; }
+                        for line in Bridge.app-notes: Label {
+                            text: line.text;
+                            wrap: word-wrap;
+                            font-weight: line.heading ? 700 : 400;
+                        }
+                    }
+                }
+                Muted {
+                    text: Bridge.can-upgrade ? Bridge.upgrade-note : @tr("这种安装方式不能在应用里升级，请到下载页下载");
+                    wrap: word-wrap;
+                }
+                if Bridge.app-error != "": Text { text: Bridge.app-error; color: Theme.bad; wrap: word-wrap; }
+                // 进度和“取消”在按钮上面一行：连点两下“下载并安装”点不到“取消”
+                if Bridge.download-what == "CantaBox": HorizontalLayout {
+                    spacing: 8px;
+                    Muted { text: Bridge.download-text; horizontal-stretch: 1; vertical-alignment: center; }
+                    AppButton { text: @tr("取消"); label: @tr("取消下载"); clicked => { Bridge.cancel-download(); } }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    AppButton { text: @tr("打开下载页"); clicked => { Bridge.open-download(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    AppButton {
+                        text: @tr("以后再说");
+                        init => { self.focus(); }
+                        clicked => { root.dismiss(); }
+                    }
+                    if Bridge.can-upgrade: AppButton {
+                        primary: true;
+                        text: @tr("下载并安装");
+                        // 装的时候重复点由 Rust 挡掉：禁用会丢键盘焦点
+                        clicked => { Bridge.upgrade(); }
+                    }
+                }
+            }
+        }
+    }
+}

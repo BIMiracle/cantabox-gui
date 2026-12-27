@@ -6,11 +6,23 @@ use crate::config::mask;
 use crate::i18n::localize;
 use crate::kernel::Flavor;
 use crate::service::{self, ServiceState};
-use crate::store::Site;
+use crate::store::{Site, Tunnel};
 use crate::update::geo;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// 流量隧道页要的东西。单独问：名单要解析整份配置，不该每次查状态都做
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct TunnelsView {
+    pub list: Vec<Tunnel>,
+    /// 出口不在当前订阅里、因而没写进配置的那几条的端口
+    pub off: Vec<u16>,
+    /// 当前配置里的策略组和节点
+    pub outbounds: Vec<String>,
+    /// 当前订阅是 sing-box 的：隧道不起作用
+    pub singbox: bool,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Status {

@@ -34,7 +34,8 @@ use std::time::Duration;
 /// 7：TUN 一律接管 IPv6（系统禁用了的除外）；sing-box 出站改成只放行认识的（`bridge` 能改路由表）；
 /// 拒绝靠 YAML 别名撑大的配置；写给 mihomo 的配置改成 JSON（重新输出 YAML 会丢引号）。
 /// Linux 旁路由（`Start.gateway`、`Started.note`，都带缺省值）也算在这一版：7 发布前加的，不再加一
-pub const PROTO: u32 = 7;
+/// 8：`harden` 放行只听本机的流量隧道
+pub const PROTO: u32 = 8;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Req {

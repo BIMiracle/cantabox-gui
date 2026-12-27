@@ -1,5 +1,11 @@
 import { TrayState } from "tray.slint";
 
+/// 发布说明里的一行
+export struct NoteLine {
+    text: string,
+    heading: bool,
+}
+
 export struct SubRow {
     id: string,
     name: string,
@@ -101,6 +107,14 @@ export struct RuleRow {
 }
 
 /// “从网页导入”里的一行。`ours` = 这一行管的链接都由我们打开
+export struct TunnelRow {
+    port: int,
+    title: string,
+    note: string,
+    /// 出口不在当前订阅里
+    off: bool,
+}
+
 export struct LinkRow {
     scheme: string,
     ours: bool,
@@ -407,6 +421,14 @@ export global Bridge {
     callback remove-script(string);
 
     /// 测试页（5d）。结果只在内存里
+    /// 测试页的网速测试：两个方向各一行文字和颜色等级
+    in property <string> speed-down;
+    in property <int> speed-down-level;
+    in property <string> speed-up;
+    in property <int> speed-up-level;
+    in property <bool> speed-busy;
+    callback start-speed();
+    callback cancel-speed();
     in property <[SiteRow]> sites;
     in property <[UnlockRow]> unlocks;
     in property <bool> sites-busy;
@@ -421,9 +443,9 @@ export global Bridge {
     /// 行号；-1 = 全部
     callback check-unlock(int);
 
-    /// 设置页。外观与语言："dark"/"light"/"system"、"zh"/"en"
+    /// 设置页。外观与语言："dark"/"light"/"system"、"system"/"zh"/"en"
     in property <string> theme: "dark";
-    in property <string> lang: "zh";
+    in property <string> lang: "system";
     in property <string> test-url;
     in property <string> service-title;
     in property <string> service-note;
@@ -448,6 +470,12 @@ export global Bridge {
     /// CantaBox 自己的检查结果：状态文字、可下载的版本（空 = 没有新版本）、错误
     in property <string> app-status;
     in property <string> app-newer;
+    /// 新版本的发布说明
+    in property <[NoteLine]> app-notes;
+    /// 更新弹窗开着
+    in-out property <bool> update-open;
+    /// 这次开窗点开过：侧栏的呼吸灯不再闪
+    in-out property <bool> update-seen;
     in property <string> app-error;
     callback open-download();
     /// 应用能自己升级；不能就只有“打开下载页”
@@ -520,6 +548,23 @@ export global Bridge {
     in property <int> http-port;
     in property <int> socks-port;
     callback set-port(int, string);
+
+    // 设置 → 流量隧道
+    in property <[TunnelRow]> tunnels;
+    in property <[string]> tunnel-outbounds;
+    in property <bool> tunnels-singbox;
+    /// 配置换过几次（`Status.applied`）：停在子页里时订阅被托盘换了，靠它重取
+    in property <int> applied;
+    /// 添加表单：协议 0 TCP、1 UDP、2 两者；出口是 `tunnel-outbounds` 里的第几个，0 = 按规则走
+    in-out property <int> tunnel-network;
+    in-out property <string> tunnel-port;
+    in-out property <string> tunnel-target;
+    in-out property <int> tunnel-outbound;
+    in-out property <string> tunnel-error;
+    in property <bool> tunnel-busy;
+    callback open-tunnels();
+    callback add-tunnel();
+    callback remove-tunnel(int);
     /// 局域网里的设备也能用这几个端口；`lan-address` 说它们该填什么，没开是空；
     /// `lan-copy` 是点“复制”拿到的地址，没连上局域网也是空
     in property <bool> allow-lan;

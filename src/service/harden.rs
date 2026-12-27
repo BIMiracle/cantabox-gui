@@ -8,12 +8,38 @@
 use crate::config::{
     LAN_V4, LOOPBACK, RunParams, STRIPPED, block_easytier, check_size, clean_tun,
     clean_tun_inbound, drop_provider_paths, expand_merge, reject_endpoint_inbound,
-    sanitize_singbox, set_listen, to_mihomo,
+    sanitize_singbox, set_listen, to_mihomo, tunnel_value,
 };
 use crate::kernel::Flavor;
+use crate::store::{MAX_TUNNELS, Tunnel, check_tunnels};
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::Value;
 use std::path::{Component, Path};
+
+/// 托盘写的那种样子的隧道（对象写法、只听本机、端口不低于 1024）才认，照它重新拼一份
+fn loopback_tunnel(v: &Value) -> Option<Value> {
+    let known = ["network", "address", "target", "proxy"];
+    let keys_ok = v
+        .as_mapping()?
+        .keys()
+        .all(|k| k.as_str().is_some_and(|k| known.contains(&k)));
+    let network = v.get("network")?.as_sequence()?;
+    let network: Vec<&str> = network.iter().map(Value::as_str).collect::<Option<_>>()?;
+    let port = v.get("address")?.as_str()?;
+    let port = port.strip_prefix(LOOPBACK)?.strip_prefix(':')?;
+    let proxy = match v.get("proxy") {
+        Some(p) => p.as_str()?,
+        None => "",
+    };
+    let t = Tunnel {
+        network: network.join("/"),
+        port: port.parse().ok().filter(|_| !port.starts_with('+'))?,
+        target: v.get("target")?.as_str()?.into(),
+        proxy: proxy.into(),
+    };
+    let ok = keys_ok && check_tunnels(std::slice::from_ref(&t), [0; 3]).is_ok();
+    ok.then(|| tunnel_value(&t))
+}
 
 /// 控制端口与三个入口端口必须 ≥ 1024：root 能绑特权端口（设计 §4.2）
 fn user_port(what: &str, p: Option<u64>) -> Result<u64, String> {
@@ -74,8 +100,21 @@ fn mihomo(config: &str, p: &RunParams) -> Result<String, String> {
 
     // 清单会删掉 `port`、`socks-port`（托盘靠它清掉订阅写的），所以先取出来，校验过再放回去
     let entries = ["mixed-port", "port", "socks-port"].map(|k| (k, m.remove(k)));
+    // 流量隧道也开监听：只留托盘写的那种只听本机的
+    let tunnels = m.remove("tunnels");
+    let tunnels: Vec<Value> = tunnels
+        .as_ref()
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(loopback_tunnel)
+        .take(MAX_TUNNELS)
+        .collect();
     for k in STRIPPED {
         m.remove(*k);
+    }
+    if !tunnels.is_empty() {
+        m.insert("tunnels".into(), tunnels.into());
     }
     for (k, p) in entries {
         if let Some(p) = p {
@@ -273,6 +312,34 @@ mod tests {
 
     fn hs_err(input: &str) -> String {
         harden(SingBox, input, &params()).unwrap_err()
+    }
+
+    /// 流量隧道是唯一放行的订阅外监听：只认托盘写的那种样子，只听本机的非特权端口；不合的整条丢掉
+    #[test]
+    fn only_loopback_tunnels_survive() {
+        let ok = "tunnels:
+- {network: [tcp, udp], address: '127.0.0.1:6000', target: 'a.com:443', proxy: P}
+- {network: [udp], address: '127.0.0.1:6001', target: '1.1.1.1:53'}
+";
+        assert_eq!(hm(ok)["tunnels"], y(ok)["tunnels"]);
+        let merged = "a: &a {tunnels: [{network: [tcp], address: '127.0.0.1:6000', target: 'a.com:1'}, {network: [tcp], address: '0.0.0.0:6002', target: 'a.com:1'}]}\n<<: *a\n";
+        assert_eq!(hm(merged)["tunnels"].as_sequence().unwrap().len(), 1);
+        for bad in [
+            "'tcp,127.0.0.1:6000,a.com:1,P'",
+            "{network: [tcp], address: '0.0.0.0:6000', target: 'a.com:1'}",
+            "{network: [tcp], address: '[::]:6000', target: 'a.com:1'}",
+            "{network: [tcp], address: '127.0.0.1:53', target: 'a.com:1'}",
+            "{network: [tcp], address: '127.0.0.1:+6000', target: 'a.com:1'}",
+            "{network: [tcp], address: '127.0.0.1:6000', target: 'a.com'}",
+            "{network: [], address: '127.0.0.1:6000', target: 'a.com:1'}",
+            "{network: [sctp], address: '127.0.0.1:6000', target: 'a.com:1'}",
+            "{network: tcp, address: '127.0.0.1:6000', target: 'a.com:1'}",
+            "{network: [tcp], address: '127.0.0.1:6000', target: 'a.com:1', extra: 1}",
+            "{network: [tcp], address: '127.0.0.1:6000', target: 'a.com:1', proxy: [P]}",
+        ] {
+            let out = hm(&format!("tunnels: [{bad}]\n"));
+            assert!(out.get("tunnels").is_none(), "{bad}");
+        }
     }
 
     #[test]
@@ -849,6 +916,16 @@ proxies: []
                 allow_lan: lan,
                 http_port: if ports { 7891 } else { 0 },
                 socks_port: if ports { 7892 } else { 0 },
+                tunnels: vec![crate::store::Tunnel {
+                    network: "tcp/udp".into(),
+                    port: 6000,
+                    target: "[2001:db8::1]:53".into(),
+                    proxy: if ports {
+                        "DIRECT".into()
+                    } else {
+                        String::new()
+                    },
+                }],
                 ..Default::default()
             };
             let mihomo = |sub| config::build(sub, &s, &params()).unwrap();

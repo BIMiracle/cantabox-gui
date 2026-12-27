@@ -1,7 +1,7 @@
 //! 内核用不着的偏好：只存盘，不重新应用。
 use super::Engine;
 use crate::hotkey;
-use crate::store::{AUTO_TESTS, NODE_SORTS, Site, THEMES, check_sites, valid_test_url};
+use crate::store::{AUTO_TESTS, LANGS, NODE_SORTS, Site, THEMES, check_sites, valid_test_url};
 use std::collections::BTreeMap;
 use std::sync::MutexGuard;
 
@@ -43,7 +43,7 @@ impl Engine {
     }
 
     pub fn set_lang(&self, lang: &str) -> Result<(), String> {
-        if !["zh", "en"].contains(&lang) {
+        if !LANGS.contains(&lang) {
             return Err(trf!("未知语言：{lang}", "Unknown language: {lang}"));
         }
         self.set_pref(|s| s.lang = lang.into())
@@ -141,7 +141,11 @@ mod tests {
             let s = eng.status();
             (s.theme, s.lang, s.test_url)
         };
-        assert_eq!(prefs(), ("dark".into(), "zh".into(), String::new()));
+        assert_eq!(prefs(), ("dark".into(), "system".into(), String::new()));
+        for lang in ["zh", "system"] {
+            eng.set_lang(lang).unwrap();
+            assert_eq!(eng.status().lang, lang);
+        }
         for theme in ["system", "dark", "light"] {
             eng.set_theme(theme).unwrap();
             assert_eq!(eng.status().theme, theme);

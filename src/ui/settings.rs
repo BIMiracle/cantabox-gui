@@ -929,8 +929,8 @@ pub(super) mod tests {
                 s.enter();
                 got.take()
             };
-            // 走到局域网开关（同 `the_lan_address_can_be_copied`）
-            for _ in 0..8 + 5 + 3 + 1 {
+            // 走到局域网开关（同 `the_lan_address_can_be_copied`），再过一个“管理流量隧道”
+            for _ in 0..8 + 5 + 3 + 1 + 1 {
                 s.press(Key::Tab);
             }
             assert_eq!(next(), ["guard"], "不能作旁路由的平台没有这张卡片");

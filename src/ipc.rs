@@ -4,10 +4,10 @@ use crate::backup::File;
 use crate::backup::webdav;
 use crate::engine::{
     Added, ConfigView, Download, Engine, KernelInfo, NewRule, RuleBook, Status, SubEdit,
-    UpdateCheck,
+    TunnelsView, UpdateCheck,
 };
 use crate::service::serve_each;
-use crate::store::{PortKind, Secret, SubMeta};
+use crate::store::{PortKind, Secret, SubMeta, Tunnel};
 use crate::update::{AppCheck, Stop};
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
@@ -76,6 +76,10 @@ pub enum Req {
     /// 用现在的版本重装 TUN 服务，会弹系统授权框
     UpdateService,
     SetPort(PortKind, u16),
+    /// 流量隧道页要的东西，见 `Engine::tunnels`
+    Tunnels,
+    AddTunnel(Tunnel),
+    RemoveTunnel(u16),
     SetAllowLan(bool),
     SetProxyGuard(bool),
     SetProxyBypass(Vec<String>),
@@ -115,6 +119,8 @@ pub enum Req {
     About,
     /// 查两个内核和应用自己有没有新版本（联网）
     CheckUpdates,
+    /// 窗口打开时查应用自己有没有新版本，用缓存
+    CheckApp,
     /// 每天自动查一次
     SetAutoCheck(bool),
     /// "mihomo" | "sing-box"。下载加替换，可能要几分钟
@@ -169,8 +175,10 @@ pub enum Resp {
     Config(ConfigView),
     About(Vec<KernelInfo>),
     Updates(Vec<UpdateCheck>, Result<AppCheck, String>),
+    App(Result<AppCheck, String>),
     Backups(Vec<File>),
     Rules(RuleBook),
+    Tunnels(TunnelsView),
     /// 更新地理数据：换了没有，false = 已是最新
     Changed(bool),
     Progress(Option<Download>),
@@ -208,10 +216,12 @@ fn after(req: &Req) -> After {
         | Req::Config
         | Req::About
         | Req::CheckUpdates
+        | Req::CheckApp
         | Req::Backup(_)
         | Req::Backups
         | Req::RemoteBackups
         | Req::Rules
+        | Req::Tunnels
         | Req::Progress
         | Req::CancelDownload => After::Nothing,
         Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
@@ -308,6 +318,9 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::UninstallService => unit(e.uninstall_service()),
         Req::UpdateService => unit(e.update_service()),
         Req::SetPort(kind, p) => unit(e.set_port(kind, p)),
+        Req::Tunnels => Resp::Tunnels(e.tunnels()),
+        Req::AddTunnel(t) => unit(e.add_tunnel(t)),
+        Req::RemoveTunnel(port) => unit(e.remove_tunnel(port)),
         Req::SetAllowLan(on) => unit(e.set_allow_lan(on)),
         Req::SetProxyGuard(on) => unit(e.set_proxy_guard(on)),
         Req::SetProxyBypass(list) => unit(e.set_proxy_bypass(list)),
@@ -340,6 +353,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::About => Resp::About(e.about()),
         // ponytail: 三项串行查，断网时最坏约 90 秒按钮才回来；嫌慢就并行
         Req::CheckUpdates => Resp::Updates(e.check_updates(), e.check_app_update()),
+        Req::CheckApp => Resp::App(e.app_update_cached()),
         Req::SetAutoCheck(on) => unit(e.set_auto_check(on)),
         Req::UpdateKernel(name) => e
             .update_kernel(&name)

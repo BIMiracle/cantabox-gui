@@ -1,0 +1,200 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, FormItem, Input, Label, Muted, Select } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+import { SettingRow } from "settings.slint";
+
+/// 设置里的“流量隧道”子页：上面添加，下面一条一行
+export component TunnelsPage inherits VerticalLayout {
+    callback back();
+    spacing: 12px;
+    /// 和设置页一样的可读宽度
+    property <length> readable: 760px;
+    /// 在等确认删除的、取消之后焦点要放回去的是哪个端口
+    property <int> asked;
+    property <int> returning;
+    property <int> applied: Bridge.applied;
+    changed applied => { Bridge.open-tunnels(); }
+    init => {
+        Bridge.tunnel-error = "";
+        Bridge.open-tunnels();
+    }
+
+    function show(top: length, height: length) {
+        if (top - scroll.absolute-position.y < 0px) {
+            scroll.content-y += scroll.absolute-position.y - top;
+        } else if (top + height > scroll.absolute-position.y + scroll.visible-height) {
+            scroll.content-y -= top + height - scroll.absolute-position.y - scroll.visible-height;
+        }
+    }
+
+    HorizontalLayout {
+        height: 36px;
+        vertical-stretch: 0;
+        spacing: 8px;
+        Label { text: @tr("流量隧道"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("返回设置");
+                init => { self.focus(); }
+                clicked => { root.back(); }
+            }
+        }
+    }
+
+    page := Rectangle {
+        vertical-stretch: 1;
+        scroll := ScrollView {
+            x: 0;
+            width: parent.width + Theme.gutter;
+            height: parent.height;
+            VerticalLayout {
+                alignment: start;
+                padding-right: Theme.gutter + max(0px, page.width - root.readable);
+                spacing: 8px;
+
+                Muted {
+                    text: @tr("本机（127.0.0.1）的端口原样转到目标地址，只有这台电脑连得上。增删会重启内核，现有连接会断开");
+                    wrap: word-wrap;
+                }
+                if Bridge.tunnels-singbox: Text {
+                    text: @tr("当前订阅是 sing-box 类型，隧道不起作用");
+                    color: Theme.bad;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                Card {
+                    VerticalLayout {
+                        padding: Theme.inset;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FormItem {
+                                title: @tr("协议");
+                                Select {
+                                    width: 124px;
+                                    label: @tr("协议");
+                                    model: ["TCP", "UDP", "TCP + UDP"];
+                                    current-index <=> Bridge.tunnel-network;
+                                }
+                            }
+                            FormItem {
+                                title: @tr("本机端口");
+                                port := Input {
+                                    width: 110px;
+                                    label: @tr("本机端口");
+                                    placeholder: @tr("例如 6000");
+                                    text <=> Bridge.tunnel-port;
+                                    accepted => { Bridge.add-tunnel(); }
+                                }
+                            }
+                            FormItem {
+                                title: @tr("目标地址");
+                                horizontal-stretch: 1;
+                                Input {
+                                    label: @tr("目标地址");
+                                    placeholder: @tr("例如 example.com:443");
+                                    text <=> Bridge.tunnel-target;
+                                    accepted => { Bridge.add-tunnel(); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FormItem {
+                                title: @tr("出口");
+                                horizontal-stretch: 1;
+                                Select {
+                                    label: @tr("出口");
+                                    model: Bridge.tunnel-outbounds;
+                                    current-index <=> Bridge.tunnel-outbound;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: end;
+                                AppButton {
+                                    // 不禁用：禁用会丢键盘焦点，重复点击由 Rust 挡
+                                    text: Bridge.tunnel-busy ? @tr("应用中…") : @tr("添加");
+                                    label: @tr("添加隧道");
+                                    primary: true;
+                                    height: 32px;
+                                    clicked => { Bridge.add-tunnel(); }
+                                }
+                            }
+                        }
+                        if Bridge.tunnel-error != "": Text {
+                            text: Bridge.tunnel-error;
+                            color: Theme.bad;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                if Bridge.tunnels.length > 0: Card {
+                    VerticalLayout {
+                        padding: 1px;
+                        for tunnel[i] in Bridge.tunnels: VerticalLayout {
+                            if i > 0: Rectangle { height: 1px; background: Theme.line; }
+                            row := SettingRow {
+                                property <bool> waiting: root.asked == tunnel.port;
+                                title: tunnel.title;
+                                note: tunnel.off ? tunnel.note + "\n" + @tr("当前订阅里没有这个出口，这条没生效") : tunnel.note;
+                                // 红点：没生效的那条一眼看得出
+                                dot: tunnel.off ? 3 : -1;
+                                armed: self.waiting;
+                                escaped => { self.cancel(); }
+                                function cancel() { root.returning = tunnel.port; root.asked = 0; }
+                                reveal(y, h) => { root.show(y, h); }
+                                if !row.waiting: VerticalLayout {
+                                    alignment: center;
+                                    AppButton {
+                                        height: 32px;
+                                        text: @tr("删除");
+                                        label: @tr("删除隧道 {}", tunnel.title);
+                                        danger: true;
+                                        plain: true;
+                                        init => { if (root.returning == tunnel.port) { root.returning = 0; self.focus(); } }
+                                        changed focused => { if (self.focused) { row.show-self(); } }
+                                        clicked => {
+                                            row.cover-from(self.absolute-position.x);
+                                            root.returning = 0;
+                                            root.asked = tunnel.port;
+                                        }
+                                    }
+                                }
+                                if row.waiting: VerticalLayout {
+                                    alignment: center;
+                                    AppButton {
+                                        height: 32px;
+                                        text: @tr("确认删除");
+                                        danger: true;
+                                        changed focused => { if (self.focused) { row.show-self(); } }
+                                        clicked => {
+                                            // 这一行要消失了，焦点交给表单
+                                            port.focus();
+                                            Bridge.remove-tunnel(tunnel.port);
+                                            root.asked = 0;
+                                        }
+                                    }
+                                }
+                                if row.waiting: VerticalLayout {
+                                    alignment: center;
+                                    AppButton {
+                                        height: 32px;
+                                        text: @tr("取消");
+                                        label: @tr("取消删除隧道");
+                                        min-width: row.cover;
+                                        init => { self.focus(); }
+                                        changed focused => { if (self.focused) { row.show-self(); } }
+                                        clicked => { row.cancel(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
