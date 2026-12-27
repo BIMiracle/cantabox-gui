@@ -528,6 +528,20 @@ export global Bridge {
     in property <string> lan-address;
     in property <string> lan-copy;
     callback set-allow-lan(bool);
+    /// 旁路由卡片，只有 Linux 显示（`router`）。`gateway-address` 说别的设备该填什么，开关关着是空；
+    /// `gateway-copy` 同 `lan-copy`；`gateway-note` 是红字的提醒（防火墙、IPv6、系统开关没还原成）
+    in property <bool> router;
+    in property <bool> gateway;
+    /// 正在应用：可能要装服务，一定要重启内核
+    in property <bool> gateway-busy;
+    in property <string> gateway-address;
+    in property <string> gateway-copy;
+    in property <string> gateway-note;
+    /// 可选的局域网网卡，多于一块才显示；`gateway-nic` 是选着的那块，打开旁路由时带上它
+    in property <[string]> gateway-nics;
+    in-out property <string> gateway-nic;
+    callback set-gateway(bool);
+    callback pick-gateway-nic();
     /// 系统代理：防篡改、绕过名单、被改掉又设不回去的原因
     in-out property <bool> proxy-guard;
     in property <string> proxy-bypass;

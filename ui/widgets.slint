@@ -313,11 +313,19 @@ export component Select inherits Rectangle {
     in property <string> label;
     in property <[string]> model <=> box.model;
     in-out property <string> current-value <=> box.current-value;
+    in property <bool> enabled: true;
     out property <bool> focused: box.has-focus;
+    /// 用户挑了一项。程序改 `current-value` 不算，要马上做事的用它
+    callback selected();
     height: 32px;
     forward-focus: box;
     HorizontalLayout {
-        box := ComboBox { min-width: 40px; accessible-label: root.label; }
+        box := ComboBox {
+            min-width: 40px;
+            enabled: root.enabled;
+            accessible-label: root.label;
+            selected => { root.selected(); }
+        }
     }
     Edge { }
 }

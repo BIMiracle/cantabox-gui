@@ -4,7 +4,7 @@ use super::{Engine, Inner};
 use crate::service::{self, Req, ServiceState, gateway};
 use crate::store::{Settings, SideRun};
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 旁路由要读的本机目录。只有 Linux 给（`platform::router_dirs`），测试换成临时目录
 pub(super) struct SideDirs {
@@ -45,6 +45,14 @@ fn v6_default(routes: &str, dev: &str) -> bool {
         let up = u32::from_str_radix(flags, 16).is_ok_and(|x| x & 0x201 == 1);
         up && name == dev && dest.bytes().all(|b| b == b'0')
     })
+}
+
+/// 默认路由走的那块局域网网卡（`proc_net` 是 `/proc/net`，`lan` 是有局域网地址的网卡）。
+/// 窗口也用：还没选过网卡时先显示它
+pub fn default_lan_nic(proc_net: &Path, lan: &[(String, Ipv4Addr)]) -> Option<String> {
+    let routes = std::fs::read_to_string(proc_net.join("route")).unwrap_or_default();
+    let on_lan = |d: &str| lan.iter().any(|(n, _)| n == d);
+    default_dev(&routes, on_lan).map(String::from)
 }
 
 impl Engine {
@@ -96,15 +104,9 @@ impl Engine {
 
     /// 默认路由走的那块局域网网卡
     fn default_nic(&self) -> Result<String, String> {
-        let routes = self
-            .side
+        self.side
             .get()
-            .and_then(|d| std::fs::read_to_string(d.proc_net.join("route")).ok())
-            .unwrap_or_default();
-        let lan = self.lan_devs();
-        let on_lan = |d: &str| lan.iter().any(|(n, _)| n == d);
-        default_dev(&routes, on_lan)
-            .map(String::from)
+            .and_then(|d| default_lan_nic(&d.proc_net, &self.lan_devs()))
             .ok_or_else(|| {
                 tr!(
                     "没有出口网卡：默认路由不在任何一块局域网网卡上。请指定局域网网卡",

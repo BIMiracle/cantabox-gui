@@ -674,10 +674,6 @@ fn is_lan(name: &str, ip: Ipv4Addr) -> bool {
         && !VIRTUAL.iter().any(|v| name.starts_with(v))
 }
 
-pub fn lan_addrs() -> Vec<Ipv4Addr> {
-    lan_devs().into_iter().map(|(_, ip)| ip).collect()
-}
-
 /// 旁路由要读的目录（`/proc/net`、`/sys/class/net`）。None = 这个平台不能作为旁路由
 pub fn router_dirs() -> Option<(PathBuf, PathBuf)> {
     cfg!(target_os = "linux").then(|| ("/proc/net".into(), "/sys/class/net".into()))
@@ -921,7 +917,7 @@ pub(crate) mod tests {
             assert_eq!(is_lan(name, ip.parse().unwrap()), want, "{name} {ip}");
         }
         // 真的读一遍本机：不出错，也不混进回环地址
-        assert!(lan_addrs().iter().all(|ip| !ip.is_loopback()));
+        assert!(lan_devs().iter().all(|(_, ip)| !ip.is_loopback()));
     }
 
     /// 同一个 pid 靠起始时间区分是不是原来那个进程；死了的（没回收的也算）读不到

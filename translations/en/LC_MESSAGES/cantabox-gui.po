@@ -311,6 +311,27 @@ msgstr "An extra port that only takes SOCKS proxy traffic; leave empty for none"
 msgid "允许局域网连接"
 msgstr "Allow LAN connections"
 
+msgid "旁路由"
+msgstr "Side router"
+
+msgid "作为旁路由"
+msgstr "Act as a side router"
+
+msgid "同一网络里的设备把网关和 DNS 填成这台电脑，就走代理"
+msgstr "Devices on the same network go through the proxy once their gateway and DNS are set to this computer"
+
+msgid "会一起打开 TUN；开关它会重启内核。内核没在跑时，这些设备上不了网"
+msgstr "This also turns on TUN, and switching it restarts the core. While the core is not running, those devices have no internet access"
+
+msgid "复制这台电脑的地址"
+msgstr "Copy the address of this computer"
+
+msgid "局域网网卡"
+msgstr "LAN interface"
+
+msgid "别的设备接在哪个网络就选哪块；换网卡会重启内核"
+msgstr "Choose the interface on the network the other devices use; changing it restarts the core"
+
 msgid "锁定系统代理"
 msgstr "Lock system proxy"
 

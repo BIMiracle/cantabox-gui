@@ -29,6 +29,7 @@ use crate::update::{Watch, upgrade};
 use chores::Chores;
 use custom::Custom;
 use gateway::SideDirs;
+pub use gateway::default_lan_nic;
 use host::host;
 use rules::Undo;
 use std::collections::BTreeMap;

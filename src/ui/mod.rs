@@ -54,6 +54,7 @@ struct State {
     hotkeys: Rc<VecModel<crate::HotkeyRow>>,
     scripts: Rc<VecModel<crate::ScriptRow>>,
     links: Rc<VecModel<crate::LinkRow>>,
+    nics: Rc<VecModel<SharedString>>,
     /// 内核的全部节点和组，见 `Api::nodes`
     proxies: Value,
     /// 代理页选中的组
@@ -129,8 +130,10 @@ struct Snapshot {
     /// 开始读 `proxies` 的时刻
     read_at: Instant,
     sets: Vec<crate::SetRow>,
-    /// 局域网里的设备该填的地址，没开是空。见 `model::lan_text`
+    /// 局域网里的设备该填的地址，没开是空。见 `model::lan_hint`
     lan: (String, String),
+    /// “局域网网卡”可选的几块和现在显示哪块，不能作为旁路由的平台是空的。见 `model::gateway_nics`
+    nics: (Vec<String>, String),
     /// 定时存下来的备份
     backups: Vec<crate::backup::File>,
 }
@@ -150,6 +153,23 @@ fn load(l: &Link) -> Result<Snapshot, String> {
     let (proxies, sets) = nodes.map_or_else(Default::default, |n| (n.proxies, n.sets));
     let now = sets::now();
     let sets = sets::parse(&sets, now);
+    // 旁路由在用时（`side`：选定的网卡）局域网入口跟着变
+    let router = crate::platform::router_dirs();
+    let side =
+        (router.is_some() && status.gateway && status.tun).then_some(status.gateway_dev.as_str());
+    let singbox = subs
+        .iter()
+        .any(|m| m.kind == "singbox" && status.active.as_deref() == Some(&m.id));
+    // 在后台线程里取：Windows 上要解析计算机名
+    let devs = crate::platform::lan_devs();
+    let lan = match status.allow_lan {
+        true => model::lan_hint(&devs, status.mixed_port, side, singbox),
+        false => Default::default(),
+    };
+    let nics = router.map_or_else(Default::default, |(proc_net, _)| {
+        let default = crate::engine::default_lan_nic(&proc_net, &devs);
+        model::gateway_nics(&devs, &status.gateway_dev, default.as_deref())
+    });
     let mut subs: Vec<_> = subs
         .into_iter()
         .map(|m| (usage(m.used, m.total, m.expire, now), m))
@@ -178,14 +198,10 @@ fn load(l: &Link) -> Result<Snapshot, String> {
         .collect();
     // 当前的放最前，其余照旧
     subs.sort_by_key(|r| !r.active);
-    // 在后台线程里取：Windows 上要解析计算机名
-    let lan = match status.allow_lan {
-        true => model::lan_text(&crate::platform::lan_addrs(), status.mixed_port),
-        false => Default::default(),
-    };
     Ok(Snapshot {
         backups,
         lan,
+        nics,
         status,
         subs,
         proxies,
@@ -225,6 +241,11 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_allow_lan(st.allow_lan);
     b.set_lan_address(v.lan.0.into());
     b.set_lan_copy(v.lan.1.into());
+    b.set_gateway(st.gateway);
+    let (line, copy, note) = model::gateway_text(&st);
+    b.set_gateway_address(line.into());
+    b.set_gateway_copy(copy.into());
+    b.set_gateway_note(note.into());
     b.set_proxy_guard(st.proxy_guard);
     b.set_proxy_bypass(st.proxy_bypass.join(", ").into());
     b.set_proxy_error(
@@ -252,6 +273,15 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_auto_test(i32::try_from(st.auto_test_min).unwrap_or(0));
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
     STATE.with_borrow(|s| sync(&s.hotkeys, rows));
+    let (nics, shown) = v.nics;
+    let now = b.get_gateway_nic();
+    // 开着时显示存着的那块；关着时挑的还没存（打开时才记下），定时刷新别盖掉
+    let keep = !st.gateway && nics.iter().any(|n| now == n.as_str());
+    // 原地改：整个换掉的话下拉框会改回第一项
+    STATE.with_borrow(|s| sync(&s.nics, nics.into_iter().map(Into::into).collect()));
+    if !keep {
+        b.set_gateway_nic(shown.into());
+    }
     let (title, note, level, removable) = model::service_text(st.service);
     b.set_service_title(title.into());
     b.set_service_note(note.into());
@@ -534,6 +564,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     bridge.set_app_version(env!("CARGO_PKG_VERSION").into());
     bridge.set_mono_font(crate::platform::MONO_FONT.into());
     bridge.set_speed_in_title(crate::platform::SPEED_IN_TITLE);
+    bridge.set_router(crate::platform::router_dirs().is_some());
     bridge.set_app_menu(crate::platform::APP_MENU);
     bridge.set_calm(crate::platform::reduce_motion());
     bridge.set_portable(portable::on());
@@ -543,6 +574,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         bridge.set_groups(ModelRc::from(s.groups.clone()));
         bridge.set_nodes(ModelRc::from(s.nodes.clone()));
         bridge.set_hotkeys(ModelRc::from(s.hotkeys.clone()));
+        bridge.set_gateway_nics(ModelRc::from(s.nics.clone()));
     });
     let wk = w.as_weak();
     macro_rules! hook {

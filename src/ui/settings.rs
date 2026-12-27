@@ -9,6 +9,7 @@ use crate::engine::ConfigView;
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
 use crate::portable::{self, Touch};
+use crate::service::ServiceState;
 use crate::store::{PortKind, Store};
 use model::headline;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
@@ -431,6 +432,44 @@ fn set_allow_lan(w: &slint::Weak<crate::MainWindow>, l: &Link, on: bool) {
     });
 }
 
+/// 开关旁路由、换网卡：可能停在装服务的授权框上，一定要重启内核。同 `set_allow_lan`，开关做完了才动
+fn set_gateway(w: &slint::Weak<crate::MainWindow>, l: &Link, on: bool) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_gateway_busy() {
+        return;
+    }
+    b.set_gateway_busy(true);
+    // 打开时带上界面上显示的那块；关的时候不带，存着的不改
+    let dev = match on {
+        true => b.get_gateway_nic().into(),
+        false => String::new(),
+    };
+    let ready = STATE.with_borrow(|s| s.service == Some(ServiceState::Ready));
+    let busy = if on && !ready {
+        tr!("等待管理员授权…", "Waiting for administrator approval…")
+    } else {
+        applying()
+    };
+    let ok = match (on, b.get_gateway()) {
+        (false, _) => tr!("已关闭旁路由", "Side router turned off"),
+        (true, false) => tr!("已打开旁路由", "Side router turned on"),
+        (true, true) => tr!("已换局域网网卡", "LAN interface changed"),
+    };
+    act_then(w, l, Req::SetGateway { on, dev }, busy, ok, |b| {
+        b.set_gateway_busy(false);
+    });
+}
+
+/// 在网卡列表里挑了一块：开着就马上换过去。关着只是挑着，打开时带上；TUN 关着时下拉框点不了
+fn pick_gateway_nic(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_gateway() && b.get_tun() {
+        set_gateway(w, l, true);
+    }
+}
+
 /// 在文件管理器里打开数据目录。从窗口进程拉起，理由同 `edit`
 fn open_data_dir(w: &slint::Weak<crate::MainWindow>, dir: &std::path::Path) {
     let Some(ui) = w.upgrade() else { return };
@@ -588,6 +627,8 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         &wk, &l, row, &text
     ));
     hook!(on_set_allow_lan, |wk, l, on| set_allow_lan(&wk, &l, on));
+    hook!(on_set_gateway, |wk, l, on| set_gateway(&wk, &l, on));
+    hook!(on_pick_gateway_nic, |wk, l| pick_gateway_nic(&wk, &l));
     hook!(on_set_proxy_guard, |wk, l, on| {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_proxy_guard(on);
@@ -775,6 +816,148 @@ pub(super) mod tests {
             s.settle();
             s.enter();
             assert_eq!(toggled.take(), [true], "焦点丢了");
+        });
+    }
+
+    /// 打开旁路由要装服务、重启内核：做完之前再点不算，没做成开关是原来的样子，连不上托盘也放开
+    #[test]
+    fn the_side_router_switch_waits_for_the_kernel() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            let b = s.w.global::<crate::Bridge>();
+            open(s, &tray.link(), 1);
+            b.invoke_set_gateway(true);
+            assert!(b.get_gateway_busy(), "点了没反应");
+            b.invoke_set_gateway(true);
+            s.until(|| !b.get_gateway_busy());
+            assert_eq!(tray.sent.load(SeqCst), 1, "请求次数");
+            // 这里的引擎不能作为旁路由：做不成
+            let said = (b.get_gateway(), b.get_notice_kind());
+            assert_eq!(said, (false, 4), "{}", b.get_notice());
+            wire(&s.w, &nobody());
+            b.invoke_set_gateway(true);
+            s.until(|| !b.get_gateway_busy());
+        });
+    }
+
+    /// 记下窗口发来的旁路由请求（`on`、`dev`）的假托盘，一律回 `Ok`
+    #[cfg(unix)]
+    fn recorder() -> (
+        tempfile::TempDir,
+        Link,
+        std::sync::mpsc::Receiver<(bool, String)>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = std::os::unix::net::UnixListener::bind(dir.path().join("tray.sock")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut conn in socket.incoming().map_while(Result::ok) {
+                let mut line = String::new();
+                let _ = BufReader::new(&conn).read_line(&mut line);
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                if let Some(req) = v["req"].get("SetGateway") {
+                    let dev = req["dev"].as_str().unwrap_or_default().to_string();
+                    let _ = tx.send((req["on"] == true, dev));
+                }
+                let _ = conn.write_all(b"\"Ok\"\n");
+            }
+        });
+        let link = Link {
+            dir: dir.path().into(),
+            token: String::new(),
+        };
+        (dir, link, rx)
+    }
+
+    /// 打开时带上界面上显示的那块网卡，关的时候不带（存着的不改）；开着时换一块马上换，
+    /// 关着、TUN 关着时只是挑着，不能顺手把旁路由或 TUN 打开
+    #[cfg(unix)]
+    #[test]
+    fn the_side_router_sends_the_nic_on_screen() {
+        on_screen(|s| {
+            let (_d, link, sent) = recorder();
+            let b = s.w.global::<crate::Bridge>();
+            open(s, &link, 1);
+            b.set_gateway_nic("wlan0".into());
+            let asked = |what: &dyn Fn()| {
+                what();
+                s.until(|| !b.get_gateway_busy());
+                sent.try_iter().collect::<Vec<_>>()
+            };
+            let wlan = (true, "wlan0".to_string());
+            assert_eq!(
+                asked(&|| b.invoke_set_gateway(true)),
+                [(true, "wlan0".into())]
+            );
+            let off = (false, String::new());
+            assert_eq!(asked(&|| b.invoke_set_gateway(false)), [off]);
+            assert_eq!(asked(&|| b.invoke_pick_gateway_nic()), []);
+            b.set_gateway(true);
+            assert_eq!(asked(&|| b.invoke_pick_gateway_nic()), []);
+            b.set_tun(true);
+            assert_eq!(asked(&|| b.invoke_pick_gateway_nic()), [wlan]);
+        });
+    }
+
+    /// 只有能作为旁路由的平台（Linux）有这张卡片；只有一块网卡时没有“局域网网卡”；地址能复制
+    #[test]
+    fn the_side_router_card() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            open(s, &nobody(), 1);
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_set_gateway(move |on| log.borrow_mut().push(format!("gateway {on}")));
+            let log = got.clone();
+            b.on_pick_gateway_nic(move || log.borrow_mut().push("nic".into()));
+            let log = got.clone();
+            b.on_set_proxy_guard(move |_| log.borrow_mut().push("guard".into()));
+            let nics = |list: &[&str]| {
+                let list: Vec<SharedString> = list.iter().map(|&n| n.into()).collect();
+                b.set_gateway_nics(ModelRc::new(VecModel::from(list)));
+                s.settle();
+            };
+            // 往后走一个，按回车
+            let next = || {
+                s.press(Key::Tab);
+                s.settle();
+                s.enter();
+                got.take()
+            };
+            // 走到局域网开关（同 `the_lan_address_can_be_copied`）
+            for _ in 0..8 + 5 + 3 + 1 {
+                s.press(Key::Tab);
+            }
+            assert_eq!(next(), ["guard"], "不能作旁路由的平台没有这张卡片");
+            s.press(Key::Backtab);
+            b.set_router(true);
+            s.settle();
+            assert_eq!(next(), ["gateway true"]);
+            nics(&["eth0"]);
+            assert_eq!(next(), ["guard"], "只有一块网卡没得选");
+            s.press(Key::Backtab);
+            b.set_gateway_nic("eth0".into());
+            nics(&["eth0", "wlan0"]);
+            s.press(Key::Tab);
+            s.settle();
+            s.press(Key::DownArrow);
+            s.settle();
+            assert_eq!(
+                (got.take(), &*b.get_gateway_nic()),
+                (vec!["nic".to_string()], "wlan0")
+            );
+            // “复制”在开关前面；地址没了按钮跟着没，焦点交给开关
+            s.press(Key::Backtab);
+            b.set_gateway_copy("192.168.1.5".into());
+            s.settle();
+            s.press(Key::Backtab);
+            s.enter();
+            assert_eq!(*s.clipboard.borrow(), "192.168.1.5");
+            b.set_gateway_copy("".into());
+            s.settle();
+            s.enter();
+            assert_eq!(got.take(), ["gateway true"], "焦点丢了");
         });
     }
 
