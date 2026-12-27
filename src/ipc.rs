@@ -115,6 +115,8 @@ pub enum Req {
     About,
     /// 查两个内核和应用自己有没有新版本（联网）
     CheckUpdates,
+    /// 窗口打开时查应用自己有没有新版本，用缓存
+    CheckApp,
     /// 每天自动查一次
     SetAutoCheck(bool),
     /// "mihomo" | "sing-box"。下载加替换，可能要几分钟
@@ -169,6 +171,7 @@ pub enum Resp {
     Config(ConfigView),
     About(Vec<KernelInfo>),
     Updates(Vec<UpdateCheck>, Result<AppCheck, String>),
+    App(Result<AppCheck, String>),
     Backups(Vec<File>),
     Rules(RuleBook),
     /// 更新地理数据：换了没有，false = 已是最新
@@ -208,6 +211,7 @@ fn after(req: &Req) -> After {
         | Req::Config
         | Req::About
         | Req::CheckUpdates
+        | Req::CheckApp
         | Req::Backup(_)
         | Req::Backups
         | Req::RemoteBackups
@@ -340,6 +344,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::About => Resp::About(e.about()),
         // ponytail: 三项串行查，断网时最坏约 90 秒按钮才回来；嫌慢就并行
         Req::CheckUpdates => Resp::Updates(e.check_updates(), e.check_app_update()),
+        Req::CheckApp => Resp::App(e.app_update_cached()),
         Req::SetAutoCheck(on) => unit(e.set_auto_check(on)),
         Req::UpdateKernel(name) => e
             .update_kernel(&name)

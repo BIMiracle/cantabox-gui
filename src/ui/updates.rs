@@ -137,7 +137,8 @@ pub(super) fn show_updates(b: &crate::Bridge<'_>, st: &Status) {
                     });
                 }
             } else if k.app.is_none() && name == APP {
-                k.app = Some(Ok(AppCheck::Newer(version.clone())));
+                let (version, notes) = (version.clone(), String::new());
+                k.app = Some(Ok(AppCheck::Newer { version, notes }));
             }
         }
     });

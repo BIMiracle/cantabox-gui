@@ -122,6 +122,8 @@ type LanDevs = Box<dyn Fn() -> Vec<(String, std::net::Ipv4Addr)> + Send + Sync>;
 
 pub struct Engine {
     releases: OnceLock<Releases>,
+    /// 上一次查到的应用新版本，什么时候查的
+    app_check: Mutex<Option<(Instant, crate::update::AppCheck)>>,
     /// 本机现在的局域网网卡和地址。没设就是没有：测试漏了设，也不会真的对外监听
     lan: OnceLock<LanDevs>,
     /// 旁路由要读的目录。没设就是这个平台不能作为旁路由
@@ -224,6 +226,7 @@ impl Engine {
         };
         Arc::new(Engine {
             releases: OnceLock::new(),
+            app_check: Mutex::default(),
             kind: OnceLock::new(),
             lan: OnceLock::new(),
             side: OnceLock::new(),

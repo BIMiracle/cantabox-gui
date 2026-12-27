@@ -53,6 +53,8 @@ pub const GEO: &str = "geo";
 /// 自动检查更新：每天一次；没查成，多久之后再试
 const CHECK_EVERY: u64 = 86400;
 const CHECK_RETRY: Duration = Duration::from_secs(3600);
+/// 打开窗口时查应用新版本的结果用多久：GitHub 匿名访问按 IP 限次，代理出口又是很多人共用的
+const APP_CACHE: Duration = Duration::from_secs(6 * 3600);
 
 impl Engine {
     fn latest_release(&self, f: Flavor) -> Result<update::Release, String> {
@@ -90,7 +92,27 @@ impl Engine {
     /// 应用自己有没有新版本（6c 设计 §1）。用户点“检查更新”时调，开了自动检查的每天调一次
     pub fn check_app_update(&self) -> Result<AppCheck, String> {
         let r = self.releases.get_or_init(Releases::github);
-        update::latest_app(&r.source, env!("CARGO_PKG_VERSION"), self.proxy_port())
+        let got = update::latest_app(&r.source, env!("CARGO_PKG_VERSION"), self.proxy_port());
+        if let Ok(check) = &got {
+            *self.app_cache() = Some((Instant::now(), check.clone()));
+        }
+        got
+    }
+
+    fn app_cache(&self) -> std::sync::MutexGuard<'_, Option<(Instant, AppCheck)>> {
+        self.app_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 窗口打开时用的：最近查过就用那次的结果
+    pub fn app_update_cached(&self) -> Result<AppCheck, String> {
+        let cached = self
+            .app_cache()
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < APP_CACHE)
+            .map(|(_, check)| check.clone());
+        cached.map_or_else(|| self.check_app_update(), Ok)
     }
 
     /// 下载新版、换上、起收尾进程（7e 设计 §5.5）。返回 Ok 之后托盘要马上退出。
@@ -215,7 +237,7 @@ impl Engine {
             }
         }
         let app = self.check_app_update().map(|c| match c {
-            AppCheck::Newer(v) => Some(v),
+            AppCheck::Newer { version, .. } => Some(version),
             AppCheck::Latest | AppCheck::NoRelease => None,
         });
         let mut results = vec![(APP, app)];
@@ -768,10 +790,49 @@ mod tests {
         let (_d, eng) = bare(ServiceCfg::noop("/nonexistent/cantabox-test.sock".into()));
         let pinned = [false; 2];
         assert!(eng.releases.set(Releases { source, pinned }).is_ok());
+        let (version, notes) = ("999.0.0".into(), String::new());
         assert_eq!(
             eng.check_app_update(),
-            Ok(AppCheck::Newer("999.0.0".into()))
+            Ok(AppCheck::Newer { version, notes })
         );
+    }
+
+    /// 打开窗口就查一次（不看“每天自动检查”）：6 小时内不重复问 GitHub，没查成的不记；手动查总是问
+    #[cfg(unix)]
+    #[test]
+    fn app_update_is_cached_for_the_window() {
+        use std::sync::{Arc, Mutex};
+        let hits = Arc::new(Mutex::new(0));
+        let up = Arc::new(Mutex::new(false));
+        let (h, u) = (hits.clone(), up.clone());
+        let server = crate::backup::webdav::testing::serve(move |_| {
+            *h.lock().unwrap() += 1;
+            if !*u.lock().unwrap() {
+                return 500.into();
+            }
+            let body = br#"{"tag_name":"v999.0.0","body":"- x"}"#.to_vec();
+            crate::backup::webdav::testing::Answer(200, vec![], body)
+        });
+        let (_d, eng) = bare(ServiceCfg::noop("/nonexistent/cantabox-test.sock".into()));
+        let source = Source {
+            api: format!("http://127.0.0.1:{}", server.port),
+            web: String::new(),
+        };
+        let pinned = [false; 2];
+        assert!(eng.releases.set(Releases { source, pinned }).is_ok());
+        let asked = || std::mem::take(&mut *hits.lock().unwrap());
+        assert!(eng.app_update_cached().is_err());
+        assert!(asked() > 0);
+        *up.lock().unwrap() = true;
+        let newer = Ok(AppCheck::Newer {
+            version: "999.0.0".into(),
+            notes: "- x".into(),
+        });
+        assert_eq!(eng.app_update_cached(), newer);
+        assert_eq!(eng.app_update_cached(), newer);
+        assert_eq!(asked(), 1);
+        assert_eq!(eng.check_app_update(), newer);
+        assert_eq!(asked(), 1);
     }
 
     #[cfg(unix)]

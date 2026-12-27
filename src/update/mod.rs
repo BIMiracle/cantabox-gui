@@ -33,12 +33,18 @@ impl Source {
 /// 查应用自己有没有新版本的结果
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum AppCheck {
-    /// 有更新的版本（不带 `v`）
-    Newer(String),
+    /// 有更新的版本（不带 `v`）和它的发布说明（Markdown 原文，可能是空的）
+    Newer {
+        version: String,
+        notes: String,
+    },
     Latest,
     /// 还没有已发布的版本
     NoRelease,
 }
+
+/// 发布说明最多带这么多字节进界面
+const NOTES_LIMIT: usize = 16 << 10;
 
 /// 版本号要显示在菜单和界面上
 const TAG_LIMIT: usize = 32;
@@ -53,11 +59,9 @@ pub fn app_page(version: &str) -> String {
 
 /// `current` 是正在跑的版本。标签只认“数字和点”（版本号会拼进下载页地址），严格更大才算新版本
 fn parse_app_release(json: &str, current: &str) -> Result<AppCheck, String> {
-    let tag = serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .and_then(|v| v["tag_name"].as_str().map(String::from));
-    let version = tag
-        .as_deref()
+    let v = serde_json::from_str::<serde_json::Value>(json).unwrap_or_default();
+    let version = v["tag_name"]
+        .as_str()
         .map(|t| t.strip_prefix('v').unwrap_or(t))
         .filter(|v| {
             v.len() <= TAG_LIMIT
@@ -71,7 +75,11 @@ fn parse_app_release(json: &str, current: &str) -> Result<AppCheck, String> {
             )
         })?;
     Ok(if version_key(version) > version_key(current) {
-        AppCheck::Newer(version.into())
+        let body = v["body"].as_str().unwrap_or_default();
+        AppCheck::Newer {
+            version: version.into(),
+            notes: body[..body.floor_char_boundary(NOTES_LIMIT)].into(),
+        }
     } else {
         AppCheck::Latest
     })
@@ -95,7 +103,7 @@ pub fn app_release(
     proxy: Option<u16>,
 ) -> Result<Release, String> {
     let json = latest_json(src, APP_REPO, proxy)?;
-    let AppCheck::Newer(version) = parse_app_release(&json, current)? else {
+    let AppCheck::Newer { version, .. } = parse_app_release(&json, current)? else {
         return Err(tr!("已是最新", "Up to date").into());
     };
     let name = asset(&version).ok_or(tr!(
@@ -780,7 +788,10 @@ mod tests {
     /// 只认“数字和点”的标签，按数字段比大小，严格更大才算新版本（6c 设计 §1）
     #[test]
     fn app_release_is_compared_by_numbers() {
-        let newer = |v: &str| Some(AppCheck::Newer(v.into()));
+        let newer = |v: &str| {
+            let (version, notes) = (v.into(), String::new());
+            Some(AppCheck::Newer { version, notes })
+        };
         let latest = Some(AppCheck::Latest);
         for (json, current, want) in [
             (r#"{"tag_name":"v0.2.0"}"#, "0.1.0", newer("0.2.0")),
@@ -809,6 +820,23 @@ mod tests {
         );
     }
 
+    /// 发布说明随版本号带回来；太长的在字符边界上截断
+    #[test]
+    fn app_release_carries_the_notes() {
+        let notes = |body: &str| {
+            let json = serde_json::json!({"tag_name": "v9.0.0", "body": body}).to_string();
+            match parse_app_release(&json, "0.1.0") {
+                Ok(AppCheck::Newer { notes, .. }) => notes,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(notes("## 新增\n- 甲"), "## 新增\n- 甲");
+        // 每个字三个字节，上限不是三的倍数
+        let long = notes(&"字".repeat(NOTES_LIMIT));
+        assert_eq!(long.len(), NOTES_LIMIT / 3 * 3);
+        assert!(long.chars().all(|c| c == '字'));
+    }
+
     /// 查的是本仓库；404 是“还没发布”不算失败，别的错误照报
     #[cfg(unix)]
     #[test]
@@ -821,7 +849,11 @@ mod tests {
         };
         let check = |src: &Source| latest_app(src, "0.1.0", None);
         let published = testing::serve(routes(r#"{"tag_name":"v0.2.0"}"#));
-        assert_eq!(check(&published), Ok(AppCheck::Newer("0.2.0".into())));
+        let newer = AppCheck::Newer {
+            version: "0.2.0".into(),
+            notes: String::new(),
+        };
+        assert_eq!(check(&published), Ok(newer));
         let nothing = testing::serve(Default::default());
         assert_eq!(check(&nothing), Ok(AppCheck::NoRelease));
         // 没人监听的端口：连不上

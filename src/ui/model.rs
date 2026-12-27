@@ -549,7 +549,7 @@ pub fn app_row(
     }
     let row = match check {
         None => AppRow::default(),
-        Some(Ok(AppCheck::Newer(v))) => AppRow {
+        Some(Ok(AppCheck::Newer { version: v, .. })) => AppRow {
             newer: v.clone(),
             ..status(&trf!("有新版本 {v}", "Version {v} is available"))
         },
@@ -1200,7 +1200,10 @@ mod tests {
             newer: newer.into(),
             error: error.into(),
         };
-        let newer = || Some(Ok(AppCheck::Newer("0.2.0".into())));
+        let newer = || {
+            let (version, notes) = ("0.2.0".into(), String::new());
+            Some(Ok(AppCheck::Newer { version, notes }))
+        };
         for (check, upgrading, failed, want) in [
             (None, false, None, row("", "", "")),
             (newer(), false, None, row("有新版本 0.2.0", "0.2.0", "")),
