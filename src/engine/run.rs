@@ -595,7 +595,7 @@ impl Engine {
             }
         };
         off();
-        let upgrading = self.chores().upgrading;
+        let upgrading = self.handed_over.load(Relaxed);
         let mut g = self.g();
         off(); // 刚才没关成的再试一次
         // 应用内升级：旁路由的内核和阻断规则留给新版接管。停内核（给服务发 `Stop`）会撤规则、还原转发，

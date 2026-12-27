@@ -87,6 +87,17 @@ impl Engine {
         self.apply_or_revert(&mut g, |s| s.tun = prev)
     }
 
+    /// 应用内升级后第一次启动：装着的 TUN 服务协议对不上就起不了内核，开着 TUN 的人会一直直连。用户刚点完升级、
+    /// 人在电脑前，直接走一次“更新服务”（弹授权框）。只是版本旧的照常能用，不打扰
+    pub fn after_upgrade(&self) {
+        if self.store.load_settings().tun
+            && service::probe(&self.svc.socket) == (ServiceState::Outdated, false)
+            && let Err(e) = self.update_service()
+        {
+            self.note_error(e);
+        }
+    }
+
     /// 先关 TUN（内核回到用户位置）再卸：应用失败也照卸，服务已死也要能卸（3a 设计 §4.5）。
     /// 卸载同样弹授权框，在引擎锁外调
     pub fn uninstall_service(&self) -> Result<(), String> {
@@ -255,6 +266,60 @@ mod tests {
         let l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
         Some((sd, socket, l))
+    }
+
+    /// 只回答 `Hello` 的服务：装着它的是别的版本的应用
+    #[cfg(unix)]
+    fn hello_only(proto: u32) -> (tempfile::TempDir, PathBuf) {
+        use std::io::{BufRead, Write};
+        let sd = tempfile::tempdir().unwrap();
+        let socket = sd.path().join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut line = String::new();
+                let _ = std::io::BufReader::new(&c).read_line(&mut line);
+                let hello = Resp::Hello {
+                    proto,
+                    version: "0.0.0".into(),
+                };
+                let _ = writeln!(c, "{}", serde_json::to_string(&hello).unwrap());
+            }
+        });
+        (sd, socket)
+    }
+
+    /// 应用内升级后第一次启动：开着 TUN、装着的服务协议对不上（内核起不来）才去更新服务（弹授权框）。
+    /// 只是版本旧的照常能用，不打扰
+    #[cfg(unix)]
+    #[test]
+    fn after_upgrade_updates_only_a_service_that_cannot_start_the_core() {
+        use crate::service::PROTO;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (tun, proto, installs) in [
+            (true, PROTO - 1, 1),
+            (false, PROTO - 1, 0),
+            (true, PROTO, 0),
+        ] {
+            let n = Arc::new(AtomicUsize::new(0));
+            let n2 = n.clone();
+            let (_sd, socket) = hello_only(proto);
+            let (_d, eng) = bare(ServiceCfg {
+                socket,
+                install: Box::new(move || {
+                    n2.fetch_add(1, Ordering::SeqCst);
+                    Err("用户取消".into())
+                }),
+                uninstall: Box::new(|| Ok(())),
+            });
+            let mut s = eng.store.load_settings();
+            s.tun = tun;
+            eng.store.save_settings(&s).unwrap();
+            eng.after_upgrade();
+            assert_eq!(n.load(Ordering::SeqCst), installs, "{tun} {proto}");
+            // 取消了要说得出来
+            assert_eq!(eng.status().error.is_some(), installs > 0, "{tun} {proto}");
+        }
     }
 
     #[cfg(unix)]

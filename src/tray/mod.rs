@@ -442,6 +442,9 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             // 走到这里就算新版起来了。内核没起来不算：多半是订阅的事，换回旧版也一样
             if upgraded.upgraded {
                 std::thread::spawn(move || crate::update::upgrade::settle(&data));
+                // 授权框可能一直开着，别耽误下面看护内核、也别拖住收尾进程
+                let e2 = e.clone();
+                std::thread::spawn(move || e2.after_upgrade());
             }
             // 要联网、可能很久的事单独一个线程，别耽误下面看护内核
             let e2 = e.clone();

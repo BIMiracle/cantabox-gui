@@ -156,6 +156,8 @@ pub struct Engine {
     sysproxy_port: Mutex<Option<u16>>,
     /// 正在退出：代理已经关了，手上的活做完也不能再打开
     quitting: AtomicBool,
+    /// 新版已经换上、交给收尾进程了：这次退出是为了升级。下载着的时候退出不算
+    handed_over: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -241,6 +243,7 @@ impl Engine {
             alerts: Mutex::default(),
             sysproxy_port: Mutex::default(),
             quitting: AtomicBool::new(false),
+            handed_over: AtomicBool::new(false),
             inner: Mutex::new(inner),
         })
     }

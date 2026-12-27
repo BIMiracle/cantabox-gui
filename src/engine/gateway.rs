@@ -268,6 +268,8 @@ mod tests {
     use crate::store::ProcRef;
     use std::path::PathBuf;
     #[cfg(unix)]
+    use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(unix)]
     use std::time::Duration;
 
     #[test]
@@ -631,6 +633,19 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         check(&e3, pid);
     }
 
+    /// 新版还在下载时就退出了（菜单、注销）：和平常退出一样恢复原样，没有新版来接管
+    #[cfg(unix)]
+    #[test]
+    fn quitting_while_downloading_restores_the_system() {
+        let Some(t) = t_gw() else { return };
+        add(&t, GOOD, "mihomo");
+        t.eng.set_gateway(true, "").unwrap();
+        t.eng.chores().upgrading = true;
+        t.eng.shutdown();
+        assert!(t.blocking().is_none());
+        assert!(!svc_status(&t.socket).0);
+    }
+
     /// 应用内升级时托盘退出：旁路由不能断，内核和阻断规则留给新版接管。停内核、发 `Stop` 都会撤规则，本来就开着
     /// 转发的机器上设备就直连了
     #[cfg(unix)]
@@ -642,7 +657,7 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         t.eng.set_gateway(true, "").unwrap();
         let mark = t.fake.log().len();
         let pid = svc_status(&t.socket).1;
-        t.eng.chores().upgrading = true;
+        t.eng.handed_over.store(true, Relaxed);
         t.eng.shutdown();
         t.eng.shutdown(); // 可能被调用两次
         assert_eq!(svc_status(&t.socket), (true, pid));

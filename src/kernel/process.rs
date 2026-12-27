@@ -179,8 +179,8 @@ impl Kernel {
             }
             ServiceState::Outdated => {
                 return Err(tr!(
-                    "TUN 服务版本过旧，请重新开启 TUN 以重装",
-                    "The TUN service is outdated; turn TUN on again to reinstall it"
+                    "TUN 服务版本过旧，请在设置页点“更新服务”",
+                    "The TUN service is outdated; click “Update service” in Settings"
                 )
                 .into());
             }
