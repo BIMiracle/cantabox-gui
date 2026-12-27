@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Escape, FormItem, IconButton, Label, Muted, Placeholder, SearchBox, Segment, Segmented, Select } from "widgets.slint";
+import { AppButton, Card, Escape, FormItem, Label, Muted, Placeholder, RowIcon, SearchBox, Segment, Segmented, Select } from "widgets.slint";
 import { Bridge, ConnRow } from "bridge.slint";
 import { CoreDown } from "coredown.slint";
 
@@ -58,7 +58,7 @@ component ConnItem inherits Rectangle {
         }
         if Bridge.can-add-rules && root.conn.can-rule: VerticalLayout {
             alignment: center;
-            IconButton {
+            RowIcon {
                 // 焦点同下面的 ×：在它上面时顺序也要定住
                 property <string> held-id;
                 /// 表单关了，焦点回到打开它的那一行
@@ -82,7 +82,7 @@ component ConnItem inherits Rectangle {
         if root.closable: VerticalLayout {
             alignment: center;
             // 关掉的行也留着它：藏掉的话，键盘刚按过的焦点就丢了
-            IconButton {
+            RowIcon {
                 // 得到焦点时记下是哪一条，失去时报同一个（继续之后行里可能换了连接）
                 property <string> held-id;
                 changed focused => {
@@ -90,7 +90,7 @@ component ConnItem inherits Rectangle {
                     Bridge.conns-focus(self.held-id, self.focused);
                 }
                 dimmed: root.gone;
-                icon: "M6 6L18 18M18 6L6 18";
+                icon: "M5 5L19 19M19 5L5 19";
                 label: root.gone ? @tr("{} 已关闭", root.conn.host) : @tr("断开 {}", root.conn.host);
                 clicked => { if !root.gone { Bridge.conns-close(root.conn.id); } }
             }

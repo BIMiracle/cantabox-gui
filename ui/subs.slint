@@ -1,15 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Escape, FormItem, Icon, IconButton, Icons, Label, Muted, Input, Select } from "widgets.slint";
+import { AppButton, Card, Escape, FormItem, Icon, IconButton, Icons, Label, Muted, Input, RowIcon, Select } from "widgets.slint";
 import { Bridge, SubRow } from "bridge.slint";
 import { SubEditor } from "subedit.slint";
-
-/// 一行右边的图标：没有字，画大些才认得清
-component RowIcon inherits IconButton {
-    icon-size: 24px;
-    width: 36px;
-    height: 36px;
-}
 
 component SubItem inherits Escape {
     in property <SubRow> sub;

@@ -2121,7 +2121,7 @@ mod tests {
                 let closed = open.get();
                 let mut hit = Vec::new();
                 for y in (110..480).step_by(20) {
-                    for x in (650..710).step_by(5) {
+                    for x in (635..710).step_by(5) {
                         let before = open.get();
                         s.click(x as f32, y as f32);
                         if open.get() > before {
@@ -2138,7 +2138,7 @@ mod tests {
                 // 图标两边都点出去过，才算哪里都试了
                 let (first, last) = (hit.iter().min(), hit.iter().max());
                 assert!(
-                    first > Some(&650) && last < Some(&705),
+                    first > Some(&635) && last < Some(&705),
                     "{first:?}..{last:?}"
                 );
             }

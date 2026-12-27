@@ -458,6 +458,13 @@ export component IconButton inherits Rectangle {
     Tooltip { Tip { text: !root.enabled && root.reason != "" ? root.reason : root.label; } }
 }
 
+/// 订阅页、连接页一行右边的图标：没有字，画大些才认得清。两页共用，大小要一致
+export component RowIcon inherits IconButton {
+    icon-size: 20px;
+    width: 35px;
+    height: 35px;
+}
+
 /// `RowTools` 平时多宽，规则页的表头也要空出来
 export global Tools {
     out property <length> edge: 76px;
