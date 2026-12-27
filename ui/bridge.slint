@@ -537,11 +537,13 @@ export global Bridge {
     in property <string> gateway-address;
     in property <string> gateway-copy;
     in property <string> gateway-note;
-    /// 可选的局域网网卡，多于一块才显示；`gateway-nic` 是选着的那块，打开旁路由时带上它
+    /// 可选的局域网网卡，多于一块才显示；`gateway-nic` 是选着的那块，打开旁路由时带上它。`gateway-applied-nic`
+    /// 是存着的那块：开着旁路由时两者不同才能点“应用”
     in property <[string]> gateway-nics;
     in-out property <string> gateway-nic;
+    in property <string> gateway-applied-nic;
     callback set-gateway(bool);
-    callback pick-gateway-nic();
+    callback apply-gateway-nic();
     /// 系统代理：防篡改、绕过名单、被改掉又设不回去的原因
     in-out property <bool> proxy-guard;
     in property <string> proxy-bypass;

@@ -624,10 +624,11 @@ export component SettingsPage inherits VerticalLayout {
                                 }
                             }
                             if Bridge.gateway-nics.length > 1: Divider { }
-                            if Bridge.gateway-nics.length > 1: SettingRow {
+                            if Bridge.gateway-nics.length > 1: nic-row := SettingRow {
+                                property <bool> on-apply;
                                 title: @tr("局域网网卡");
                                 note: @tr("别的设备接在哪个网络就选哪块；换网卡会重启内核");
-                                focused: nic.focused;
+                                focused: nic.focused || (Bridge.gateway && self.on-apply);
                                 reveal(y, h) => { root.show(y, h); }
                                 VerticalLayout {
                                     alignment: center;
@@ -636,9 +637,23 @@ export component SettingsPage inherits VerticalLayout {
                                         label: @tr("局域网网卡");
                                         model: Bridge.gateway-nics;
                                         current-value <=> Bridge.gateway-nic;
-                                        // 开着旁路由、TUN 关着时换网卡会顺手把 TUN 打开，先打开 TUN 再换
-                                        enabled: !Bridge.gateway || Bridge.tun;
-                                        selected => { Bridge.pick-gateway-nic(); }
+                                    }
+                                }
+                                // 开着时换网卡要点一下：下拉框有焦点时滚轮、方向键都会换选项，而换走网卡会让原网卡
+                                // 那边的设备直连。TUN 关着时换网卡会顺手把 TUN 打开，先打开 TUN 再换
+                                if Bridge.gateway: VerticalLayout {
+                                    alignment: center;
+                                    AppButton {
+                                        changed focused => {
+                                            nic-row.on-apply = self.focused;
+                                            if (self.focused) { nic-row.show-self(); }
+                                        }
+                                        height: 32px;
+                                        text: @tr("应用");
+                                        label: @tr("应用局域网网卡");
+                                        enabled: Bridge.tun && !Bridge.gateway-busy
+                                            && Bridge.gateway-nic != Bridge.gateway-applied-nic;
+                                        clicked => { Bridge.apply-gateway-nic(); }
                                     }
                                 }
                             }

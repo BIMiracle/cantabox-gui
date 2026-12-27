@@ -703,6 +703,13 @@ pub fn gateway_nics(
     (list, shown)
 }
 
+/// 下拉框现在该显示哪块。`now` 是选着的，`applied` 是上次刷新时存着的那块：两者不同说明挑了还没应用，定时刷新
+/// 不能盖掉它
+pub fn shown_nic(now: &str, applied: &str, saved: &str, nics: &[String]) -> String {
+    let picked = now != applied && nics.iter().any(|n| n == now);
+    if picked { now.into() } else { saved.into() }
+}
+
 /// 端口输入框。和引擎用同一个范围，当场就能说清。`can_close`：空着或填 0 是关掉
 pub fn parse_port(s: &str, can_close: bool) -> Result<u16, String> {
     if can_close && matches!(s.trim(), "" | "0") {
@@ -1428,6 +1435,29 @@ mod tests {
         check(&st, ("", "", ""));
         st.gateway_note = Some("甲\n乙".into());
         check(&st, ("", "", "甲\n乙"));
+    }
+
+    #[test]
+    fn shown_nic_cases() {
+        let nics = ["eth0".to_string(), "wlan0".to_string()];
+        for (now, applied, saved, want) in [
+            // 还没显示过
+            ("", "", "eth0", "eth0"),
+            // 没挑过别的：跟着存着的走
+            ("eth0", "eth0", "wlan0", "wlan0"),
+            // 挑了还没应用：定时刷新别盖掉
+            ("wlan0", "eth0", "eth0", "wlan0"),
+            // 应用成了
+            ("wlan0", "eth0", "wlan0", "wlan0"),
+            // 挑的那块没了
+            ("usb0", "eth0", "eth0", "eth0"),
+        ] {
+            assert_eq!(
+                shown_nic(now, applied, saved, &nics),
+                want,
+                "{now} {applied} {saved}"
+            );
+        }
     }
 
     #[test]

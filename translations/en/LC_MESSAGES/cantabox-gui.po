@@ -329,6 +329,9 @@ msgstr "Copy the address of this computer"
 msgid "局域网网卡"
 msgstr "LAN interface"
 
+msgid "应用局域网网卡"
+msgstr "Apply LAN interface"
+
 msgid "别的设备接在哪个网络就选哪块；换网卡会重启内核"
 msgstr "Choose the interface on the network the other devices use; changing it restarts the core"
 

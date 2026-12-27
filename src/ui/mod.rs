@@ -274,14 +274,16 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
     STATE.with_borrow(|s| sync(&s.hotkeys, rows));
     let (nics, shown) = v.nics;
-    let now = b.get_gateway_nic();
-    // 开着时显示存着的那块；关着时挑的还没存（打开时才记下），定时刷新别盖掉
-    let keep = !st.gateway && nics.iter().any(|n| now == n.as_str());
+    let now = model::shown_nic(
+        &b.get_gateway_nic(),
+        &b.get_gateway_applied_nic(),
+        &shown,
+        &nics,
+    );
     // 原地改：整个换掉的话下拉框会改回第一项
     STATE.with_borrow(|s| sync(&s.nics, nics.into_iter().map(Into::into).collect()));
-    if !keep {
-        b.set_gateway_nic(shown.into());
-    }
+    b.set_gateway_nic(now.into());
+    b.set_gateway_applied_nic(shown.into());
     let (title, note, level, removable) = model::service_text(st.service);
     b.set_service_title(title.into());
     b.set_service_note(note.into());

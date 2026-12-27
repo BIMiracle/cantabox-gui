@@ -461,11 +461,11 @@ fn set_gateway(w: &slint::Weak<crate::MainWindow>, l: &Link, on: bool) {
     });
 }
 
-/// 在网卡列表里挑了一块：开着就马上换过去。关着只是挑着，打开时带上；TUN 关着时下拉框点不了
-fn pick_gateway_nic(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+/// 开着旁路由时点了网卡旁的“应用”。关着时只是挑着，打开时带上
+fn apply_gateway_nic(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
-    if b.get_gateway() && b.get_tun() {
+    if b.get_gateway() && b.get_tun() && b.get_gateway_nic() != b.get_gateway_applied_nic() {
         set_gateway(w, l, true);
     }
 }
@@ -628,7 +628,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     ));
     hook!(on_set_allow_lan, |wk, l, on| set_allow_lan(&wk, &l, on));
     hook!(on_set_gateway, |wk, l, on| set_gateway(&wk, &l, on));
-    hook!(on_pick_gateway_nic, |wk, l| pick_gateway_nic(&wk, &l));
+    hook!(on_apply_gateway_nic, |wk, l| apply_gateway_nic(&wk, &l));
     hook!(on_set_proxy_guard, |wk, l, on| {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_proxy_guard(on);
@@ -892,11 +892,15 @@ pub(super) mod tests {
             );
             let off = (false, String::new());
             assert_eq!(asked(&|| b.invoke_set_gateway(false)), [off]);
-            assert_eq!(asked(&|| b.invoke_pick_gateway_nic()), []);
+            assert_eq!(asked(&|| b.invoke_apply_gateway_nic()), []);
             b.set_gateway(true);
-            assert_eq!(asked(&|| b.invoke_pick_gateway_nic()), []);
+            assert_eq!(asked(&|| b.invoke_apply_gateway_nic()), []);
             b.set_tun(true);
-            assert_eq!(asked(&|| b.invoke_pick_gateway_nic()), [wlan]);
+            // 选着的就是在用的那块：没什么可换
+            b.set_gateway_applied_nic("wlan0".into());
+            assert_eq!(asked(&|| b.invoke_apply_gateway_nic()), []);
+            b.set_gateway_applied_nic("eth0".into());
+            assert_eq!(asked(&|| b.invoke_apply_gateway_nic()), [wlan]);
         });
     }
 
@@ -910,7 +914,7 @@ pub(super) mod tests {
             let log = got.clone();
             b.on_set_gateway(move |on| log.borrow_mut().push(format!("gateway {on}")));
             let log = got.clone();
-            b.on_pick_gateway_nic(move || log.borrow_mut().push("nic".into()));
+            b.on_apply_gateway_nic(move || log.borrow_mut().push("nic".into()));
             let log = got.clone();
             b.on_set_proxy_guard(move |_| log.borrow_mut().push("guard".into()));
             let nics = |list: &[&str]| {
@@ -938,15 +942,25 @@ pub(super) mod tests {
             assert_eq!(next(), ["guard"], "只有一块网卡没得选");
             s.press(Key::Backtab);
             b.set_gateway_nic("eth0".into());
+            b.set_gateway_applied_nic("eth0".into());
             nics(&["eth0", "wlan0"]);
             s.press(Key::Tab);
             s.settle();
+            // 换了选项不马上应用：下拉框有焦点时滚轮、方向键都会换选项，换走网卡会让原网卡那边的设备直连
             s.press(Key::DownArrow);
             s.settle();
-            assert_eq!(
-                (got.take(), &*b.get_gateway_nic()),
-                (vec!["nic".to_string()], "wlan0")
-            );
+            assert_eq!((got.take(), &*b.get_gateway_nic()), (vec![], "wlan0"));
+            // 开着旁路由时点“应用”才换
+            b.set_gateway(true);
+            b.set_tun(true);
+            s.settle();
+            s.press(Key::Tab);
+            s.settle();
+            s.enter();
+            assert_eq!(got.take(), ["nic"]);
+            s.press(Key::Backtab);
+            b.set_gateway(false);
+            s.settle();
             // “复制”在开关前面；地址没了按钮跟着没，焦点交给开关
             s.press(Key::Backtab);
             b.set_gateway_copy("192.168.1.5".into());
