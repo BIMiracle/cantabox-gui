@@ -9,6 +9,8 @@ CantaBox GUI is released under GPL-3.0 (see `LICENSE`). The package also contain
 | sing-box（含 Cronet，BSD-3-Clause / includes Cronet） | GPL-3.0-or-later | https://github.com/SagerNet/sing-box |
 | meta-rules-dat（`geo/`） | GPL-3.0 | https://github.com/MetaCubeX/meta-rules-dat |
 | Slint | GPL-3.0 | https://github.com/slint-ui/slint |
+| libxkbcommon（仅 AppImage，取自 Ubuntu 22.04 / AppImage only, from Ubuntu 22.04） | MIT 等 / MIT and others（`libxkbcommon.copyright`） | https://github.com/xkbcommon/libxkbcommon |
+| libxcb-xkb（同上 / as above） | MIT（`libxcb.copyright`） | https://gitlab.freedesktop.org/xorg/lib/libxcb |
 
 版本与下载地址见本项目的 `packaging/kernels.lock`。
 Versions and download URLs are in `packaging/kernels.lock` of this project.
