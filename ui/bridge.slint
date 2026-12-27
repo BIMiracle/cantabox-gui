@@ -1,5 +1,11 @@
 import { TrayState } from "tray.slint";
 
+/// 发布说明里的一行
+export struct NoteLine {
+    text: string,
+    heading: bool,
+}
+
 export struct SubRow {
     id: string,
     name: string,
@@ -448,6 +454,12 @@ export global Bridge {
     /// CantaBox 自己的检查结果：状态文字、可下载的版本（空 = 没有新版本）、错误
     in property <string> app-status;
     in property <string> app-newer;
+    /// 新版本的发布说明
+    in property <[NoteLine]> app-notes;
+    /// 更新弹窗开着
+    in-out property <bool> update-open;
+    /// 这次开窗点开过：侧栏的呼吸灯不再闪
+    in-out property <bool> update-seen;
     in property <string> app-error;
     callback open-download();
     /// 应用能自己升级；不能就只有“打开下载页”

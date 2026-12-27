@@ -675,6 +675,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     testpage::wire(&w, &link);
     exitip::wire(&w);
     reload(&wk, &link, |_| ());
+    updates::check_app(&wk, &link);
     watch_traffic(wk.clone(), link.clone());
     let timer = slint::Timer::default();
     {
@@ -2008,7 +2009,6 @@ mod tests {
                     ("移除 WebDAV", 7, 3, 4),
                     ("删备份", 7, 3, 9),
                     ("恢复备份", 7, 3, 10),
-                    ("升级", 7, 4, 1),
                 ] {
                     b.set_running(page == 3 || page == 4);
                     s.w.set_settings_tab(tab);
@@ -2160,14 +2160,9 @@ mod tests {
                     started.set(started.get() + 1);
                     b.set_download_what(what.into());
                     b.set_download_text("下载中 0%（0.0 / 29.1 MB）".into());
-                    if what == "CantaBox" {
-                        b.set_app_newer("".into());
-                        b.set_app_status("正在安装…".into());
-                    }
                 }
             };
             b.on_update_geo(begin("geo"));
-            b.on_upgrade(begin("CantaBox"));
             let kernels = Rc::new(VecModel::<crate::KernelRow>::default());
             b.set_kernels(ModelRc::from(kernels.clone()));
             let row = |action: &str| crate::KernelRow {
@@ -2186,7 +2181,7 @@ mod tests {
             for lang in ["", "en"] {
                 slint::select_bundled_translation(lang).unwrap();
                 // 从最后往回数第几个是要点的那个
-                for (what, back) in [("CantaBox", 1), ("geo", 4), ("mihomo", 5)] {
+                for (what, back) in [("geo", 3), ("mihomo", 4)] {
                     for part in [0., 0.5, 1.] {
                         b.set_download_what("".into());
                         b.set_app_status("".into());
@@ -2196,11 +2191,6 @@ mod tests {
                         s.w.set_settings_tab(4);
                         s.open(7);
                         (0..back).for_each(|_| s.press(Key::Backtab));
-                        if what == "CantaBox" {
-                            // 先问一次，焦点在“取消”上，前一个是“确认安装”
-                            s.enter();
-                            s.press(Key::Backtab);
-                        }
                         s.settle();
                         let ((left, right), (top, bottom)) = s.focused_box();
                         let (x, y) = (left + 1. + (right - left - 2.) * part, (top + bottom) / 2.);
@@ -2212,6 +2202,92 @@ mod tests {
                         s.pass(Duration::from_millis(120));
                         s.click(x, y);
                     }
+                }
+            }
+        });
+    }
+
+    /// 更新弹窗：侧栏提醒和设置页的“查看更新”点开它，Esc 和缺省按钮关掉；
+    /// 入口上连点两下什么都不做成，“下载并安装”连点两下只开始一次、点不到“取消”
+    #[test]
+    fn the_update_dialog_installs_only_from_its_button() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            b.on_cancel_download(|| panic!("取消了"));
+            b.on_open_download(|| panic!("开了下载页"));
+            let started = Rc::new(Cell::new(0));
+            let (wk, count) = (s.w.as_weak(), started.clone());
+            b.on_upgrade(move || {
+                count.set(count.get() + 1);
+                let w = wk.unwrap();
+                let b = w.global::<crate::Bridge>();
+                b.set_download_what("CantaBox".into());
+                b.set_download_text("下载中 0%（0.0 / 29.1 MB）".into());
+            });
+            b.set_app_newer("9.9.9".into());
+            b.set_can_upgrade(true);
+            b.set_upgrade_note("下载 9.9.9 后 CantaBox 会退出再自动打开".into());
+            // 侧栏最下面那一行
+            let remind = || {
+                s.click(60., 496.);
+                s.settle();
+            };
+            for lang in ["", "en"] {
+                slint::select_bundled_translation(lang).unwrap();
+                b.set_download_what("".into());
+                started.set(0);
+                s.open(0);
+                remind();
+                assert!(b.get_update_open() && b.get_update_seen(), "{lang}：没点开");
+                s.press(Key::Escape);
+                s.settle();
+                assert!(!b.get_update_open(), "{lang}：Esc 没关");
+                // 打开时焦点在“以后再说”上
+                remind();
+                s.enter();
+                assert!(!b.get_update_open() && started.get() == 0, "{lang}");
+                // 后一个是“下载并安装”
+                remind();
+                s.press(Key::Tab);
+                s.settle();
+                let ((left, right), (top, bottom)) = s.focused_box();
+                let (x, y) = ((left + right) / 2., (top + bottom) / 2.);
+                s.click(x, y);
+                s.shot();
+                s.pass(Duration::from_millis(120));
+                s.click(x, y);
+                s.settle();
+                assert!(started.get() >= 1, "{lang}：没点到");
+                b.set_update_open(false);
+                s.settle();
+            }
+        });
+        // 设置页另开一个窗口：上面关掉弹窗后焦点留在侧栏上
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            b.on_upgrade(|| panic!("连点两下就装了"));
+            b.on_open_download(|| panic!("开了下载页"));
+            b.set_app_newer("9.9.9".into());
+            b.set_can_upgrade(true);
+            for lang in ["", "en"] {
+                slint::select_bundled_translation(lang).unwrap();
+                s.open(0);
+                s.w.set_settings_tab(4);
+                s.open(7);
+                // 更新与关于最后一个是“查看更新”
+                s.press(Key::Backtab);
+                s.settle();
+                let ((left, right), (top, bottom)) = s.focused_box();
+                for part in [0.05, 0.5, 0.95] {
+                    let (x, y) = (left + (right - left) * part, (top + bottom) / 2.);
+                    s.click(x, y);
+                    s.shot();
+                    s.pass(Duration::from_millis(120));
+                    s.click(x, y);
+                    s.settle();
+                    assert!(b.get_update_open(), "{lang} {part}：没打开，或第二下关掉了");
+                    b.set_update_open(false);
+                    s.settle();
                 }
             }
         });

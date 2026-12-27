@@ -13,6 +13,7 @@ import { ConfigPage } from "configview.slint";
 import { TestPage } from "testpage.slint";
 import { SetsPage } from "sets.slint";
 import { NoticeBar } from "notice.slint";
+import { UpdateDialog, VersionLine } from "updatedialog.slint";
 import { TrayState } from "tray.slint";
 
 /// 自带控件（输入框、下拉框）跟着主题走。用绑定而不是在 `changed` 里赋值：和自绘的颜色在同一帧里变
@@ -222,6 +223,7 @@ export component MainWindow inherits Window {
                     padding-left: 10px;
                     Muted { text: @tr("兼容模式 · {}", Bridge.compat); overflow: elide; }
                 }
+                VersionLine { }
             }
         }
         Rectangle { width: 1px; background: Theme.line; }
@@ -300,6 +302,29 @@ export component MainWindow inherits Window {
                 }
             }
             NoticeBar { }
+        }
+    }
+
+    // 弹窗用 PopupWindow：开着时 Tab 只在它里面走，碰不到背后的页面
+    update := PopupWindow {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        close-policy: PopupClosePolicy.no-auto-close;
+        UpdateDialog {
+            width: 100%;
+            height: 100%;
+            dismiss => { Bridge.update-open = false; }
+        }
+    }
+    property <bool> update-open: Bridge.update-open;
+    changed update-open => {
+        if (root.update-open) {
+            Bridge.update-seen = true;
+            update.show();
+        } else {
+            update.close();
         }
     }
 }

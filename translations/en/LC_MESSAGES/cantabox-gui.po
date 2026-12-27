@@ -603,12 +603,6 @@ msgstr "Geo data"
 msgid "下载并安装"
 msgstr "Download and install"
 
-msgid "取消安装新版本"
-msgstr "Cancel installing the new version"
-
-msgid "确认安装"
-msgstr "Confirm install"
-
 msgid "打开下载页"
 msgstr "Open download page"
 
@@ -936,9 +930,6 @@ msgstr "Upload now"
 msgid "每天自动检查"
 msgstr "Check every day"
 
-msgid "只提示，不下载；关着时不会自己联网去查"
-msgstr "Only tells you, never downloads. When off, nothing is checked on its own"
-
 msgid "应用商店程序"
 msgstr "Microsoft Store apps"
 
@@ -1133,3 +1124,24 @@ msgstr "Show All"
 
 msgid "关闭面板"
 msgstr "Close Panel"
+
+msgid "有新版本 v{}"
+msgstr "Version {} is available"
+
+msgid "当前版本 v{}"
+msgstr "You have v{}"
+
+msgid "没有拿到发布说明，可以到下载页查看"
+msgstr "No release notes available; see the download page"
+
+msgid "这种安装方式不能在应用里升级，请到下载页下载"
+msgstr "This installation cannot update itself; get the new version from the download page"
+
+msgid "以后再说"
+msgstr "Later"
+
+msgid "查看更新"
+msgstr "View update"
+
+msgid "后台每天查一次，只提示不下载；打开窗口时总会查"
+msgstr "Checks once a day in the background and only notifies; opening the window always checks"

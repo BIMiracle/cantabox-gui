@@ -543,9 +543,17 @@ pub fn app_row(
         status: s.into(),
         ..Default::default()
     };
-    // 下载的时候那一行显示的是进度，看不到这句
+    // 在装的时候版本号还在：弹窗要用它当标题
     if upgrading {
-        return status(tr!("正在安装…", "Installing…"));
+        let newer = match check {
+            Some(Ok(AppCheck::Newer { version, .. })) => version.clone(),
+            _ => String::new(),
+        };
+        // 下载的时候那一行显示的是进度，看不到这句
+        return AppRow {
+            newer,
+            ..status(tr!("正在安装…", "Installing…"))
+        };
     }
     let row = match check {
         None => AppRow::default(),
@@ -567,6 +575,57 @@ pub fn app_row(
         },
         _ => row,
     }
+}
+
+/// 发布说明最多显示这么多行
+const NOTE_LINES: usize = 300;
+
+/// `[字](地址)` 只留字
+fn unlink(line: &str) -> String {
+    let (mut out, mut rest) = (String::new(), line);
+    while let Some((before, after)) = rest.split_once('[') {
+        out += before;
+        let link = after.split_once("](").and_then(|(text, tail)| {
+            let (_, tail) = tail.split_once(')')?;
+            (!text.contains('[')).then_some((text, tail))
+        });
+        match link {
+            Some((text, tail)) => {
+                out += text;
+                rest = tail;
+            }
+            None => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out + rest
+}
+
+/// 发布说明（GitHub 上的 Markdown）→ 弹窗里的行。只认标题和列表，其余记号去掉
+pub fn note_lines(md: &str) -> Vec<crate::NoteLine> {
+    let line = |raw: &str| {
+        let indent = &raw[..raw.len() - raw.trim_start().len()];
+        let t = raw.trim();
+        let title = t.trim_start_matches('#');
+        let bold = |t: &str| {
+            let inner = t.strip_prefix("**")?.strip_suffix("**")?;
+            (!inner.contains("**")).then_some(())
+        };
+        let heading = (title.len() < t.len() && title.starts_with(' ')) || bold(t).is_some();
+        let text = if heading { title.trim_start() } else { t };
+        let text = match text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
+            Some(item) => format!("{indent}• {item}"),
+            None => text.into(),
+        };
+        let text = unlink(&text).replace("**", "").replace('`', "");
+        (!text.is_empty()).then(|| crate::NoteLine {
+            text: text.into(),
+            heading,
+        })
+    };
+    md.lines().filter_map(line).take(NOTE_LINES).collect()
 }
 
 /// 点“下载并安装”之后的说明。说的要和实际一样：托盘退出、内核停掉的几秒里流量不走代理
@@ -1193,6 +1252,30 @@ mod tests {
         }
     }
 
+    /// 发布说明是 Markdown，界面只认标题和列表，别的记号去掉
+    #[test]
+    fn note_lines_cases() {
+        let lines = |md: &str| -> Vec<(String, bool)> {
+            let lines = note_lines(md).into_iter();
+            lines.map(|l| (l.text.to_string(), l.heading)).collect()
+        };
+        let md = "## 新增\r\n\r\n**节点链接导入**\n- 认得 `ss`、`vmess`\n  - 子项\n* 星号\n\
+                  - [说明](https://example.com/x) 和 [没闭合\n普通的一句 **重点** 话\n#标签不是标题";
+        let want = [
+            ("新增", true),
+            ("节点链接导入", true),
+            ("• 认得 ss、vmess", false),
+            ("  • 子项", false),
+            ("• 星号", false),
+            ("• 说明 和 [没闭合", false),
+            ("普通的一句 重点 话", false),
+            ("#标签不是标题", false),
+        ];
+        assert_eq!(lines(md), want.map(|(t, h)| (t.to_string(), h)));
+        assert!(lines("").is_empty() && lines("\n \n").is_empty());
+        assert_eq!(lines(&"- x\n".repeat(400)).len(), 300);
+    }
+
     #[test]
     fn app_row_cases() {
         let row = |status: &str, newer: &str, error: &str| AppRow {
@@ -1207,8 +1290,8 @@ mod tests {
         for (check, upgrading, failed, want) in [
             (None, false, None, row("", "", "")),
             (newer(), false, None, row("有新版本 0.2.0", "0.2.0", "")),
-            // 在装的时候没有按钮可点
-            (newer(), true, None, row("正在安装…", "", "")),
+            // 在装的时候版本号还在：弹窗要用它当标题
+            (newer(), true, None, row("正在安装…", "0.2.0", "")),
             // 没成：还能再试，也能去下载页
             (
                 newer(),
