@@ -823,7 +823,9 @@ pub mod testing {
                 if p.is_dir() {
                     walk(root, &p, out);
                 } else {
-                    let k = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                    // Windows 上是反斜杠：键统一写 `/`，断言里按它认
+                    let k = p.strip_prefix(root).unwrap().to_string_lossy();
+                    let k = k.replace(std::path::MAIN_SEPARATOR, "/");
                     out.insert(k, std::fs::read_to_string(&p).unwrap());
                 }
             }
@@ -941,7 +943,8 @@ mod tests {
         assert!(f.log().is_empty());
     }
 
-    /// 网卡名原样成为参数数组里的一项，不经过 shell
+    /// 网卡名原样成为参数数组里的一项，不经过 shell。Windows 上这种名字建不出假网卡的目录
+    #[cfg(unix)]
     #[test]
     fn dev_name_goes_in_as_one_argument() {
         let odd = "x;$(id)'`\"*";

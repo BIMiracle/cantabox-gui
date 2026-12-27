@@ -275,8 +275,14 @@ mod tests {
             assert!(e.contains("相同"), "{e}");
             assert!(listening(b), "{kind:?}");
         }
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let taken = udp.local_addr().unwrap().port();
+        // 只占 UDP：同号的 TCP 要空着，不然报的是 TCP（同时跑的别的测试可能正占着）
+        let (_udp, taken) = loop {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = udp.local_addr().unwrap().port();
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                break (udp, port);
+            }
+        };
         let e = t.eng.set_port(PortKind::Socks, taken).unwrap_err();
         // 人已经在填端口的地方了，不用再叫他去设置页
         let want = "（UDP）用不了：被别的程序占用，或被系统保留。换一个端口，或先退出占用它的程序";
