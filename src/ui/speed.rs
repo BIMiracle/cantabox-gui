@@ -25,7 +25,7 @@ pub struct Limits {
 
 pub const LIMITS: Limits = Limits {
     time: Duration::from_secs(10),
-    bytes: 200_000_000,
+    bytes: 1_000_000_000,
     streams: 4,
     down_chunk: 25_000_000,
     up_start: 64 << 10,

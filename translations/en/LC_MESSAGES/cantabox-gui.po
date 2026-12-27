@@ -1161,8 +1161,8 @@ msgstr "Speed"
 msgid "按当前模式和规则走"
 msgstr "Follows the current mode and rules"
 
-msgid "会消耗代理流量：每个方向测 10 秒，最多 200 MB"
-msgstr "Uses proxy traffic: 10 seconds each way, at most 200 MB"
+msgid "会消耗代理流量：每个方向测 10 秒，最多 1 GB"
+msgstr "Uses proxy traffic: 10 seconds each way, at most 1 GB"
 
 msgid "流量隧道"
 msgstr "Tunnels"
