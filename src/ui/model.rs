@@ -603,7 +603,8 @@ fn unlink(line: &str) -> String {
     out + rest
 }
 
-/// 发布说明（GitHub 上的 Markdown）→ 弹窗里的行。只认标题和列表，其余记号去掉
+/// 发布说明（GitHub 上的 Markdown）→ 弹窗里的行。只认标题和列表，其余记号去掉；
+/// 到“## 下载”为止：发布说明的惯例是把挑哪个文件写在最后，应用里自己挑
 pub fn note_lines(md: &str) -> Vec<crate::NoteLine> {
     let line = |raw: &str| {
         let indent = &raw[..raw.len() - raw.trim_start().len()];
@@ -625,7 +626,8 @@ pub fn note_lines(md: &str) -> Vec<crate::NoteLine> {
             heading,
         })
     };
-    md.lines().filter_map(line).take(NOTE_LINES).collect()
+    let shown = md.lines().take_while(|l| l.trim() != "## 下载");
+    shown.filter_map(line).take(NOTE_LINES).collect()
 }
 
 /// 点“下载并安装”之后的说明。说的要和实际一样：托盘退出、内核停掉的几秒里流量不走代理
@@ -1274,6 +1276,10 @@ mod tests {
         assert_eq!(lines(md), want.map(|(t, h)| (t.to_string(), h)));
         assert!(lines("").is_empty() && lines("\n \n").is_empty());
         assert_eq!(lines(&"- x\n".repeat(400)).len(), 300);
+        // “下载”一节是给网页上的人看的：应用里不用挑文件，表格画出来也是一堆竖线
+        let md = "## 修复\n- 甲\n\n## 下载\n\n| 系统 | 文件 |\n| --- | --- |\n\n**完整改动**：https://example.com";
+        let want = [("修复", true), ("• 甲", false)];
+        assert_eq!(lines(md), want.map(|(t, h)| (t.to_string(), h)));
     }
 
     #[test]
