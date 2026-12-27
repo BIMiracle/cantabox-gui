@@ -116,7 +116,7 @@ impl Engine {
     }
 
     fn try_apply(&self, g: &mut Inner) -> Result<(), Fault> {
-        let s = self.store.load_settings();
+        let mut s = self.store.load_settings();
         (g.script_error, g.override_error, g.sub_override_error) = (None, None, None);
         let id = s
             .active
@@ -129,6 +129,7 @@ impl Engine {
             .store
             .read_body(&id)
             .map_err(|e| trf!("读取订阅失败：{e}", "Cannot read the subscription: {e}"))?;
+        self.pin_dev(&mut s, g.side.as_ref())?;
         if sub.kind == "singbox" {
             return self.apply_singbox(g, &s, &id, &body);
         }

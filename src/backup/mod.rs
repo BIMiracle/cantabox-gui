@@ -482,6 +482,12 @@ mod tests {
         let (_b, to) = store();
         to.save_sub(&sub("c3"), Some("body c")).unwrap();
         std::fs::write(to.script_path(), "Y").unwrap();
+        to.save_settings(&Settings {
+            gateway: true,
+            gateway_dev: "wlan0".into(),
+            ..Default::default()
+        })
+        .unwrap();
 
         write(&to, &parse(&bytes).unwrap()).unwrap();
         let ids: Vec<String> = to.list_subs().into_iter().map(|m| m.id).collect();
@@ -501,7 +507,8 @@ mod tests {
         assert_eq!(s.proxy_bypass, ["*.corp.example"]);
         // 改的是整台机器的保持本机现状；别人给的备份也不能替用户打开局域网访问
         assert!(!s.tun && !s.system_proxy && !s.allow_lan);
-        assert!(!s.gateway && s.gateway_dev.is_empty());
+        assert!(s.gateway);
+        assert_eq!(s.gateway_dev, "wlan0");
 
         // 备份里没有脚本：本机的删掉
         std::fs::remove_file(from.script_path()).unwrap();

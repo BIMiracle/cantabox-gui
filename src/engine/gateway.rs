@@ -48,8 +48,8 @@ fn v6_default(routes: &str, dev: &str) -> bool {
 }
 
 impl Engine {
-    /// 旁路由开关（只有 Linux），会一起打开 TUN；`dev` 空 = 默认路由那块网卡。
-    /// 同 `set_tun`：装服务在引擎锁外，“存设置 → 应用 → 失败改回”在同一把锁里
+    /// 旁路由开关（只有 Linux），会一起打开 TUN；`dev` 空 = 打开时默认路由那块网卡，记下它的名字。关的时候
+    /// 不看 `dev`。同 `set_tun`：装服务在引擎锁外，“存设置 → 应用 → 失败改回”在同一把锁里
     pub fn set_gateway(&self, on: bool, dev: &str) -> Result<(), String> {
         if on && self.side.get().is_none() {
             return Err(tr!(
@@ -59,17 +59,22 @@ impl Engine {
             .into());
         }
         let _t = self.toggle_guard()?;
+        // 找不到出口网卡就不打开，也不先去弹授权框
+        let nic = match dev {
+            _ if !on => None,
+            "" => Some(self.default_nic().map_err(|e| self.note_error(e))?),
+            dev => Some(dev.to_string()),
+        };
         if on {
             self.ready_service()?;
         }
         let mut g = self.g();
         let mut s = self.store.load_settings();
         let was = self.side_on(&s);
-        let prev = (
-            s.tun,
-            s.gateway,
-            std::mem::replace(&mut s.gateway_dev, dev.into()),
-        );
+        let prev = (s.tun, s.gateway, s.gateway_dev.clone());
+        if let Some(nic) = nic {
+            s.gateway_dev = nic;
+        }
         s.gateway = on;
         s.tun |= on;
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
@@ -89,6 +94,39 @@ impl Engine {
         s.gateway && s.tun && self.side.get().is_some()
     }
 
+    /// 默认路由走的那块局域网网卡
+    fn default_nic(&self) -> Result<String, String> {
+        let routes = self
+            .side
+            .get()
+            .and_then(|d| std::fs::read_to_string(d.proc_net.join("route")).ok())
+            .unwrap_or_default();
+        let lan = self.lan_devs();
+        let on_lan = |d: &str| lan.iter().any(|(n, _)| n == d);
+        default_dev(&routes, on_lan)
+            .map(String::from)
+            .ok_or_else(|| {
+                tr!(
+                    "没有出口网卡：默认路由不在任何一块局域网网卡上。请指定局域网网卡",
+                    "No outgoing network interface: the default route is not on any LAN interface. Pick the LAN interface"
+                )
+                .into()
+            })
+    }
+
+    /// 设置里开着旁路由而网卡名空着（手改的）：同打开时一样定下来、存下。定下后不跟着默认路由走——挪了就换网卡
+    /// 的话，旧网卡那边的设备会直连出去。`now`：在跑的内核起的时候的样子，有就记它用的那块
+    pub(super) fn pin_dev(&self, s: &mut Settings, now: Option<&SideRun>) -> Result<(), String> {
+        if !self.side_on(s) || !s.gateway_dev.is_empty() {
+            return Ok(());
+        }
+        s.gateway_dev = match now {
+            Some(n) => n.dev.clone(),
+            None => self.default_nic()?,
+        };
+        self.store.save_settings(s).map_err(|e| e.to_string())
+    }
+
     /// 现在该按什么样子作为旁路由，None = 不开。`now`：在跑的内核起的时候的样子
     pub(super) fn side_want(
         &self,
@@ -98,22 +136,14 @@ impl Engine {
         let Some(dirs) = self.side.get().filter(|_| self.side_on(s)) else {
             return Ok(None);
         };
-        let lan = self.lan_devs();
-        let dev = if s.gateway_dev.is_empty() {
-            let routes = std::fs::read_to_string(dirs.proc_net.join("route")).unwrap_or_default();
-            let on_lan = |d: &str| lan.iter().any(|(n, _)| n == d);
-            match default_dev(&routes, on_lan) {
-                Some(d) => d.to_string(),
-                // 网络闪断时一时没有默认路由：开着的接着用原来那块
-                None => now.map(|n| n.dev.clone()).ok_or(tr!(
-                    "没有出口网卡：默认路由不在任何一块局域网网卡上。请指定局域网网卡",
-                    "No outgoing network interface: the default route is not on any LAN interface. Pick the LAN interface"
-                ))?,
-            }
-        } else {
-            s.gateway_dev.clone()
+        let dev = match (s.gateway_dev.as_str(), now) {
+            // 名字还没定下来（见 `pin_dev`）
+            ("", Some(n)) => n.dev.clone(),
+            ("", None) => self.default_nic()?,
+            (dev, _) => dev.into(),
         };
-        let mut addrs: Vec<Ipv4Addr> = lan
+        let mut addrs: Vec<Ipv4Addr> = self
+            .lan_devs()
             .into_iter()
             .filter(|(n, _)| *n == dev)
             .map(|(_, ip)| ip)
@@ -121,7 +151,12 @@ impl Engine {
         addrs.sort();
         let others = gateway::others_in(&dirs.nics, &dev)
             .unwrap_or_else(|_| now.map(|n| n.others.clone()).unwrap_or_default());
-        Ok(Some(SideRun { dev, addrs, others }))
+        Ok(Some(SideRun {
+            dev,
+            addrs,
+            others,
+            note: None,
+        }))
     }
 
     /// 在跑的内核和现在该有的样子不一样，要重起
@@ -180,6 +215,13 @@ impl Engine {
         {
             let _ = service::call(sock, &Req::Stop);
         }
+    }
+
+    /// 在用的旁路由网卡的地址
+    pub(super) fn side_addrs(&self, g: &Inner) -> Vec<Ipv4Addr> {
+        let used = g.kernel.as_ref().is_some_and(|k| k.in_service());
+        let side = g.side.as_ref().filter(|_| used);
+        side.map(|x| x.addrs.clone()).unwrap_or_default()
     }
 
     /// 旁路由要告诉用户的话：服务起内核时的提示（防火墙），主路由在不在给选定网卡那边发 IPv6
@@ -324,9 +366,11 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         assert!(!main_in_service(&t.eng));
         t.eng.set_gateway(true, "").unwrap();
         let st = t.eng.status();
-        assert!(st.running && st.tun && st.gateway && st.gateway_dev.is_empty());
+        assert!(st.running && st.tun && st.gateway);
         assert!(main_in_service(&t.eng));
-        // 空 = 默认路由那块
+        // 留空 = 打开时默认路由那块，记下名字
+        assert_eq!(st.gateway_dev, "eth0");
+        assert_eq!(st.gateway_addrs, [Ipv4Addr::new(192, 0, 2, 5)]);
         assert_eq!(t.blocking().as_deref(), Some("eth0"));
         assert_eq!(t.fake.rules().len(), 4);
         assert_eq!(t.sys()["net/ipv4/ip_forward"], "1\n");
@@ -370,10 +414,13 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         assert_eq!(t.eng.status().gateway_dev, "wlan0");
         let pid = main_pid(&t.eng);
 
-        t.eng.set_gateway(false, "wlan0").unwrap();
+        t.eng.set_gateway(false, "eth0").unwrap();
         assert_ne!(main_pid(&t.eng), pid);
         assert!(main_in_service(&t.eng), "TUN 还开着");
         assert_eq!(t.blocking(), None);
+        let st = t.eng.status();
+        assert_eq!(st.gateway_dev, "wlan0", "关的时候不改网卡");
+        assert!(st.gateway_addrs.is_empty());
         assert!(t.fake.rules().is_empty());
         let s = t.store.load_settings();
         assert!(s.tun && !s.gateway);
@@ -385,15 +432,20 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
     fn switching_cores_keeps_the_block() {
         let Some(mut t) = t_gw() else { return };
         let Some(real) = test_singbox() else { return };
-        // macOS 上的 sing-box 不认 `auto_redirect`，托盘自检前去掉
-        let bin = t.dir().join("bin/sing-box");
-        let real = crate::platform::sh_quote(&real.to_string_lossy());
-        executable(
-            &bin,
-            &format!(
-                "#!/bin/sh\nif [ \"$2\" = check ]; then\n  sed '/\"auto_redirect\": true,/d' \"$4\" > \"$4.plain\"\n  exec {real} \"$1\" check -c \"$4.plain\" -D \"$6\"\nfi\nexec {real} \"$@\"\n"
-            ),
-        );
+        // 别的系统上的 sing-box 不认 `auto_redirect`，托盘自检前去掉；Linux 上原样自检
+        let bin = if cfg!(target_os = "linux") {
+            real
+        } else {
+            let bin = t.dir().join("bin/sing-box");
+            let real = crate::platform::sh_quote(&real.to_string_lossy());
+            executable(
+                &bin,
+                &format!(
+                    "#!/bin/sh\nif [ \"$2\" = check ]; then\n  sed '/\"auto_redirect\": true,/d' \"$4\" > \"$4.plain\"\n  exec {real} \"$1\" check -c \"$4.plain\" -D \"$6\"\nfi\nexec {real} \"$@\"\n"
+                ),
+            );
+            bin
+        };
         t.set_engine(Ok(bin));
         t.already_forwarding();
         let mh = add(&t, GOOD, "mihomo");
@@ -470,7 +522,7 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         t.eng.set_gateway(true, "").unwrap();
         std::fs::write(t.dir().join("fail-once"), "").unwrap();
         t.eng.set_gateway(true, "wlan0").unwrap_err();
-        assert_eq!(t.store.load_settings().gateway_dev, "");
+        assert_eq!(t.store.load_settings().gateway_dev, "eth0");
         assert!(t.eng.status().running && main_in_service(&t.eng));
         assert_eq!(t.blocking().as_deref(), Some("eth0"));
         assert_eq!(t.store.load_run().unwrap().gateway.unwrap().dev, "eth0");
@@ -501,11 +553,11 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         }
     }
 
-    /// 内核没在跑时退出应用、关旁路由、关 TUN：系统照样还原
+    /// 内核没在跑时退出应用、关旁路由、关 TUN、卸载服务：系统照样还原
     #[cfg(unix)]
     #[test]
     fn a_dead_core_does_not_keep_the_gateway() {
-        for off in ["gateway", "tun"] {
+        for off in ["gateway", "tun", "uninstall"] {
             let Some(t) = t_gw() else { return };
             let id = add(&t, GOOD, "mihomo");
             let before = t.sys();
@@ -526,17 +578,20 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             assert!(!t.eng.status().running);
             assert_eq!(t.fake.rules().len(), 4, "起不来照样挡着");
             match off {
-                "gateway" => t.eng.set_gateway(false, "").unwrap_err(),
-                _ => t.eng.set_tun(false).unwrap_err(),
-            };
+                "gateway" => drop(t.eng.set_gateway(false, "").unwrap_err()),
+                "tun" => drop(t.eng.set_tun(false).unwrap_err()),
+                // 卸载服务：还原靠它发的 `Stop`，测试里的卸载什么都不做
+                _ => t.eng.uninstall_service().unwrap(),
+            }
             let s = t.store.load_settings();
-            assert_eq!((s.gateway, s.tun), (off == "tun", off == "gateway"));
+            assert_eq!((s.gateway, s.tun), (off != "gateway", off == "gateway"));
             assert!(t.fake.rules().is_empty(), "{off}: {:?}", t.fake.rules());
             assert_eq!(t.sys(), before, "{off}");
         }
     }
 
-    /// 托盘重启后内核要重来（换中转到一半被杀、run.json 丢了），换内核文件后重起：都交给服务换，不撤阻断规则
+    /// `restart_good`（换内核文件后靠它重起）、托盘重启后要重来的内核（换中转到一半被杀、run.json 丢了）：引擎都
+    /// 交给服务换，这几步不撤阻断规则。更新时重装服务那一段不在这里（见服务的 `closing_…`）
     #[cfg(unix)]
     #[test]
     fn replacing_the_core_never_unblocks() {
@@ -597,7 +652,7 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         assert_ne!(main_pid(&e3), pid);
     }
 
-    /// 网卡、地址、默认路由变了就重起内核（上游不更新本机地址表，排除清单是起内核时算的）
+    /// 网卡、地址变了就重起内核（上游不更新本机地址表，排除清单是起内核时算的）。默认路由挪了不跟
     #[cfg(unix)]
     #[test]
     fn the_watcher_restarts_the_core_when_the_network_changes() {
@@ -636,9 +691,55 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         assert_eq!(tick(), pid);
         assert!(!t.unblocked_since(mark), "{:?}", &t.fake.log()[mark..]);
 
+        // 跟着换的话旧网卡那边的设备就直连出去了
         std::fs::write(t.dir().join("procnet/route"), routes("wlan0")).unwrap();
-        assert_ne!(tick(), pid, "默认路由换了网卡");
-        assert_eq!(t.blocking().as_deref(), Some("wlan0"));
+        assert_eq!(tick(), pid);
+        assert_eq!(t.blocking().as_deref(), Some("eth0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gateway_needs_a_default_route_when_no_nic_is_given() {
+        let Some(t) = t_gw() else { return };
+        add(&t, GOOD, "mihomo");
+        std::fs::write(t.dir().join("procnet/route"), "Iface\tDestination\n").unwrap();
+        let e = t.eng.set_gateway(true, "").unwrap_err();
+        assert!(e.contains("出口网卡"), "{e}");
+        let s = t.store.load_settings();
+        assert!(!s.tun && !s.gateway && s.gateway_dev.is_empty());
+        assert_eq!(t.eng.status().error, Some(e));
+        assert!(t.eng.status().running && !main_in_service(&t.eng));
+    }
+
+    /// 手改的设置开着旁路由、网卡名空着：同打开时一样，取默认路由那块记下来，之后不跟着挪
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_nic_in_the_settings_is_pinned() {
+        let Some(t) = t_gw() else { return };
+        add(&t, GOOD, "mihomo");
+        let clear = || {
+            let mut s = t.store.load_settings();
+            (s.gateway, s.tun, s.gateway_dev) = (true, true, String::new());
+            t.store.save_settings(&s).unwrap();
+        };
+        let saved = || t.store.load_settings().gateway_dev;
+        clear();
+        t.eng.apply().unwrap();
+        assert_eq!(
+            (saved(), t.blocking()),
+            ("eth0".into(), Some("eth0".into()))
+        );
+
+        // 托盘开着时改的：记下在用的那块，不换
+        std::fs::write(t.dir().join("procnet/route"), routes("wlan0")).unwrap();
+        let pid = main_pid(&t.eng);
+        clear();
+        t.eng.tick();
+        assert_eq!(
+            (saved(), t.blocking()),
+            ("eth0".into(), Some("eth0".into()))
+        );
+        assert_eq!(main_pid(&t.eng), pid);
     }
 
     /// 睡醒后内核卡住（进程还在、控制接口不答）：旁路由的也要重起，只发 `Reload` 救不回来。订阅这时坏了也一样，
@@ -689,6 +790,11 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             note.contains("iptables") && !note.contains("IPv6"),
             "{note}"
         );
+        // 托盘重启接管内核后还在
+        let e2 = Down(t.engine(Err("测试里不用 sing-box".into())));
+        e2.start().unwrap();
+        assert_eq!(main_pid(&e2), main_pid(&t.eng));
+        assert_eq!(e2.status().gateway_note, Some(note));
         t.eng.set_tun(false).unwrap();
         assert_eq!(t.eng.status().gateway_note, None);
     }

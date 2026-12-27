@@ -22,7 +22,7 @@ impl Engine {
     /// 用户触发的开关在动内核之前就失败（取消授权、装不上、服务属于别人）：这些路径不经 `apply_locked`，
     /// 不记下来的话状态头看不到，只剩 stderr（从 Finder/launchd 启动时看不见）。
     /// 设计 §4.3/§4.5 要求“错误可见，不算悄悄退回”。取锁只为这一次赋值，调用时不能还持着引擎锁
-    fn note_error(&self, e: String) -> String {
+    pub(super) fn note_error(&self, e: String) -> String {
         self.g().error = Some(e.clone().into());
         e
     }

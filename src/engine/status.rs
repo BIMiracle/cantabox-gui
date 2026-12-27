@@ -41,7 +41,7 @@ pub struct Status {
     pub mode_switch: bool,
     /// TUN 设置值（不是内核此刻的位置；开关失败时已改回）
     pub tun: bool,
-    /// 旁路由开关和局域网网卡的设置值（网卡空 = 默认路由那块）
+    /// 旁路由开关和局域网网卡的设置值（没打开过是空的）
     #[serde(default)]
     pub gateway: bool,
     #[serde(default)]
@@ -49,6 +49,9 @@ pub struct Status {
     /// 旁路由时要告诉用户的话：防火墙挡着转发、主路由在分发 IPv6、系统开关没还原成
     #[serde(default)]
     pub gateway_note: Option<String>,
+    /// 在用的旁路由网卡的地址：别的设备网关和 DNS 填它。没在用是空的
+    #[serde(default)]
+    pub gateway_addrs: Vec<std::net::Ipv4Addr>,
     pub service: ServiceState,
     /// 全局脚本，按运行顺序
     #[serde(default)]
@@ -188,6 +191,7 @@ impl Engine {
         });
         let scripts = scripts.collect();
         let gateway_note = self.side_note(&g);
+        let gateway_addrs = self.side_addrs(&g);
         Status {
             running,
             error: g.error.as_ref().map(|e| localize(&e.why)),
@@ -225,6 +229,7 @@ impl Engine {
             gateway: s.gateway,
             gateway_dev: s.gateway_dev,
             gateway_note,
+            gateway_addrs,
             service,
             scripts,
             applied: g.applied,

@@ -877,6 +877,7 @@ mod tests {
             gateway: false,
             gateway_dev: String::new(),
             gateway_note: None,
+            gateway_addrs: vec![],
             service: crate::service::ServiceState::NotInstalled,
             scripts: vec![],
             applied: 0,

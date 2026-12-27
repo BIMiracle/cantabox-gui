@@ -4,7 +4,7 @@ use super::{Engine, Inner, SB_GOOD};
 use crate::config::{self, RunParams};
 use crate::kernel::{Flavor, Kernel};
 use crate::service::{self, Req, Resp, ServiceState, gateway};
-use crate::store::{RunInfo, Settings, write_private};
+use crate::store::{RunInfo, Settings, SideRun, write_private};
 use std::path::Path;
 use std::sync::TryLockError;
 use std::sync::atomic::Ordering::Relaxed;
@@ -213,7 +213,10 @@ impl Engine {
                 starting: g.starting.clone(),
                 singbox: k.flavor == Flavor::SingBox,
                 service: k.in_service(),
-                gateway: g.side.clone().filter(|_| k.in_service()),
+                gateway: g.side.clone().filter(|_| k.in_service()).map(|x| SideRun {
+                    note: k.note.clone(),
+                    ..x
+                }),
             },
             _ if proxy.is_some() || g.relay_spare.is_some() || g.starting.is_some() => {
                 RunInfo {
@@ -333,6 +336,7 @@ impl Engine {
                         secret: info.secret,
                         ..Default::default()
                     });
+                    k.note = info.gateway.as_ref().and_then(|x| x.note.clone());
                     g.kernel = Some(k);
                     g.side = info.gateway;
                 } else {
@@ -490,7 +494,9 @@ impl Engine {
         if slept {
             g.quit_quiet_until = None; // `Instant` 睡眠时不走：睡前的提醒不能压住唤醒后的崩溃
         }
-        let s = self.store.load_settings();
+        let mut s = self.store.load_settings();
+        // 运行中手改出来的空网卡名：记下在用的那块。取不到的话应用时会报
+        let _ = self.pin_dev(&mut s, g.side.as_ref());
         let has_bin = s
             .active
             .as_deref()

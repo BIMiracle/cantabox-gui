@@ -43,7 +43,7 @@ pub enum Req {
     SetMode(String),
     SetSystemProxy(bool),
     SetTun(bool),
-    /// 旁路由开关（只有 Linux），会一起打开 TUN；`dev` 空 = 默认路由那块网卡
+    /// 旁路由开关（只有 Linux），会一起打开 TUN；`dev` 空 = 现在默认路由那块网卡（记下名字），关的时候不看
     SetGateway {
         on: bool,
         dev: String,

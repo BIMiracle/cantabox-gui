@@ -40,7 +40,7 @@ pub struct Settings {
     pub tun: bool,
     /// 作为旁路由（只有 Linux，开着 TUN 时才生效）
     pub gateway: bool,
-    /// 旁路由的局域网网卡；空 = 默认路由那块
+    /// 旁路由的局域网网卡，打开时记下（`Engine::pin_dev`）；不跟着默认路由走
     pub gateway_dev: String,
     /// 老的那个全局脚本（`OLD_SCRIPT`）开着没有。应用内升级失败会退回旧版，旧版只认这个
     pub script: bool,
@@ -326,6 +326,9 @@ pub struct SideRun {
     /// 内核不接管的网卡（`service::gateway::exclude`），服务起内核时算的。多出来的网卡不在清单里，
     /// 那边的设备能用上代理
     pub others: Vec<String>,
+    /// 服务起内核时给的提示（防火墙挡着转发）：托盘重启接管内核后还要能看到
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Clone)]
