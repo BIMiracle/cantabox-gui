@@ -234,11 +234,12 @@ systemctl restart {unit_name}
 }
 
 /// 以 root 执行的卸载脚本：停并停用服务、删单元、套接字与服务目录。别的东西（用户数据、日志）不碰。
-/// 服务停的时候自己停内核、还原旁路由（SIGTERM，见 `service::run`）。被强杀的会留下记录、阻断规则和打开着的转发
-/// （`service::gateway`）：规则不删的话卸载后转发来的流量一直被挡着，只删规则的话这台机器成了开着转发、却不再挡的路由。
-/// 所以记录是这次开机的、原来没在转发，就先把转发关回去（两族各看各的）再删规则；关不回去、或者看不懂记录，
-/// 规则留着（挡着是安全的一侧，重启就没了）。记录是 `serde_json` 写的紧凑格式，按字面找字段。
-/// 别的开关（`rp_filter`、`accept_ra` 等）不管：跟转发来的流量出不出得去无关，重启就回到原样
+/// 服务停的时候只停内核、不还原旁路由（`service::server::Handle::close_gateway`），记录、阻断规则和打开着的转发
+/// （`service::gateway`）由这里收拾：规则不删的话卸载后转发来的流量一直被挡着，只删规则的话这台机器成了开着转发、
+/// 却不再挡的路由。记录是这次开机的才照它还原（重启后本来就回到原样）：原来没在转发，先把转发关回去（两族各看各的）
+/// 再删规则；关不回去、或者看不懂记录，规则留着（挡着是安全的一侧，重启就没了）。记下的其余开关（`rp_filter`、
+/// `accept_ra` 等）逐个写回，写不成不管。次序同 `gateway::restore`：`ip_forward`、`all`、`default`、每块网卡。
+/// 记录是 `serde_json` 写的紧凑格式，按字面找字段
 pub fn uninstall_script() -> String {
     uninstall_script_in(SERVICE_DIR, SERVICE_UNIT, SERVICE_SOCKET, "/proc/sys")
 }
@@ -257,6 +258,11 @@ g={record}; keep=
 if [ -f "$g" ] && grep -qF "\"boot\":\"$(cat {boot} 2>/dev/null)\"" "$g"; then
   grep -qF '"ipv4/ip_forward":"1"' "$g" || {{ grep -qF '"ipv4/ip_forward":"0"' "$g" && echo 0 > {v4}; }} || keep=1
   if grep -qF '"ipv6/conf/all/forwarding":"0"' "$g"; then echo 0 > {v6} || keep=1; fi
+  kv=$(grep -oE '"ipv[46]/conf/[^/"]+/[a-z_]+":"-?[0-9]+"' "$g")
+  {{ echo "$kv" | grep '/conf/all/'; echo "$kv" | grep '/conf/default/'; echo "$kv" | grep -vE '/conf/(all|default)/'; }} |
+    while IFS='"' read -r _ key _ value _; do
+      if [ -f {net}/"$key" ]; then echo "$value" > {net}/"$key"; fi
+    done 2>/dev/null
 fi
 if [ -z "$keep" ]; then
 {rules9120}{rules9121}fi
@@ -269,6 +275,7 @@ rm -rf {dir}
         boot = q(&format!("{proc_sys}/kernel/random/boot_id")),
         v4 = q(&format!("{proc_sys}/net/ipv4/ip_forward")),
         v6 = q(&format!("{proc_sys}/net/ipv6/conf/all/forwarding")),
+        net = q(&format!("{proc_sys}/net")),
         rules9120 = drop_rule("9120"),
         rules9121 = drop_rule("9121"),
         unit = q(unit),
@@ -713,6 +720,11 @@ g='/opt/cantabox/gateway.json'; keep=
 if [ -f "$g" ] && grep -qF "\"boot\":\"$(cat '/proc/sys/kernel/random/boot_id' 2>/dev/null)\"" "$g"; then
   grep -qF '"ipv4/ip_forward":"1"' "$g" || { grep -qF '"ipv4/ip_forward":"0"' "$g" && echo 0 > '/proc/sys/net/ipv4/ip_forward'; } || keep=1
   if grep -qF '"ipv6/conf/all/forwarding":"0"' "$g"; then echo 0 > '/proc/sys/net/ipv6/conf/all/forwarding' || keep=1; fi
+  kv=$(grep -oE '"ipv[46]/conf/[^/"]+/[a-z_]+":"-?[0-9]+"' "$g")
+  { echo "$kv" | grep '/conf/all/'; echo "$kv" | grep '/conf/default/'; echo "$kv" | grep -vE '/conf/(all|default)/'; } |
+    while IFS='"' read -r _ key _ value _; do
+      if [ -f '/proc/sys/net'/"$key" ]; then echo "$value" > '/proc/sys/net'/"$key"; fi
+    done 2>/dev/null
 fi
 if [ -z "$keep" ]; then
   ip -4 rule del pref 9120 2>/dev/null || true; ip -6 rule del pref 9120 2>/dev/null || true
@@ -727,8 +739,8 @@ rm -rf '/opt/cantabox'
     }
 
     /// 真的用 sh 跑卸载脚本，路径都指到临时目录（`systemctl`、`ip` 换成记录调用的桩，`ip` 记下当时的 `ip_forward`）。
-    /// 服务被强杀才会走到这里：记录还在、是这次开机的，原来没在转发就先把转发关回去再删规则；关不回去就留着规则
-    /// （挡着是安全的一侧）。记录是 `gateway::set` 真写出来的：脚本按字面找里面的字段
+    /// 旁路由开着时卸载（`apt remove`；服务停的时候不还原）：记录还在、是这次开机的，开关照它写回，原来没在转发就
+    /// 先把转发关回去再删规则；关不回去就留着规则（挡着是安全的一侧）。记录是 `gateway::set` 真写出来的：脚本按字面找里面的字段
     #[cfg(unix)]
     #[test]
     fn uninstall_script_turns_forwarding_back_off_before_dropping_rules() {
@@ -748,6 +760,8 @@ rm -rf '/opt/cantabox'
             then: fn(&Path, &Path),
             keep: bool,
             after: (Option<&'static str>, &'static str),
+            /// 整棵 `/proc/sys` 回到打开旁路由之前：服务退出时不还原，卸载就靠这个脚本
+            restored: bool,
         }
         let nothing: fn(&Path, &Path) = |_, _| {};
         let cases = [
@@ -758,6 +772,7 @@ rm -rf '/opt/cantabox'
                 then: nothing,
                 keep: false,
                 after: (Some("0"), "0"),
+                restored: true,
             },
             // 原来就在转发（Docker 主机）：不动，删规则
             Case {
@@ -766,6 +781,7 @@ rm -rf '/opt/cantabox'
                 then: nothing,
                 keep: false,
                 after: (Some("1"), "1"),
+                restored: true,
             },
             // 关不回去（写不进）：规则留着
             Case {
@@ -778,6 +794,7 @@ rm -rf '/opt/cantabox'
                 },
                 keep: true,
                 after: (None, "0"),
+                restored: false,
             },
             // 上次开机的记录：不算数，不写，删规则（重启后规则本来也没了）
             Case {
@@ -786,6 +803,7 @@ rm -rf '/opt/cantabox'
                 then: |root, _| put(root, "kernel/random/boot_id", "another"),
                 keep: false,
                 after: (Some("1"), "1"),
+                restored: false,
             },
             // 记录坏了、不知道原值：规则留着
             Case {
@@ -797,6 +815,7 @@ rm -rf '/opt/cantabox'
                 },
                 keep: true,
                 after: (Some("1"), "1"),
+                restored: false,
             },
             // 没有记录（服务还原过了）：删规则
             Case {
@@ -805,6 +824,7 @@ rm -rf '/opt/cantabox'
                 then: nothing,
                 keep: false,
                 after: (Some("1"), "1"),
+                restored: true,
             },
         ];
         // 桩只写一次，这一回的路径从环境变量来：macOS 头一次跑新写的可执行文件要先查一遍，每个慢半秒
@@ -837,6 +857,7 @@ rm -rf '/opt/cantabox'
             put(&root, "net/ipv4/ip_forward", c.was.0);
             put(&root, "net/ipv6/conf/all/forwarding", c.was.1);
             let backup = svc.join("gateway.json");
+            let before = tree(&root);
             if c.record {
                 gateway::set(&Fake::new(&root).sys(), &backup, "eth0").unwrap();
                 like_singbox(&root);
@@ -884,6 +905,9 @@ rm -rf '/opt/cantabox'
             }
             assert_eq!(v4_now.as_deref(), c.after.0, "{n}");
             assert_eq!(v6_now, c.after.1, "{n}");
+            if c.restored {
+                assert_eq!(tree(&root), before, "{n}");
+            }
             assert!(!svc.exists() && !unit.exists() && !sock.exists(), "{n}");
         }
     }

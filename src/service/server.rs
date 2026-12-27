@@ -515,10 +515,11 @@ impl Handle {
         self.0.restore_gateway_logged();
     }
 
-    /// 服务要退出了（SIGTERM：`systemctl stop`、重装、卸载）：停掉内核再还原旁路由，之后不再起内核。
-    /// 不能先还原：还在起的 sing-box 随后会自己打开 `ip_forward`，记录和阻断规则却都没了。
+    /// 服务要退出了（SIGTERM：`systemctl stop`、重装、卸载）：停掉内核、等它退出，之后不再起内核。**不还原**旁路由：
+    /// 重装的这一会儿没有内核，阻断规则撤了、转发开关写回原值的话，本来就开着转发的机器上设备直连出去。记录和
+    /// 规则留给下一个服务；要还原的走 `Stop`（托盘）和卸载脚本。
     /// 锁的次序同别处，先内核后旁路由：在旁路由那把锁下记下“在退出”就放开，再等内核那把（正在做的 Start
-    /// 做完；还没打开旁路由的看到“在退出”就不打开），停内核、等它退出，最后还原。可以调不止一次
+    /// 做完；还没打开旁路由的看到“在退出”就不打开），停内核。可以调不止一次
     #[cfg(unix)]
     pub fn close_gateway(&self) {
         let s = &self.0;
@@ -533,7 +534,6 @@ impl Handle {
         if let Some(mut old) = k.take() {
             old.kernel.stop();
         }
-        s.restore_gateway_logged();
     }
 }
 
@@ -605,8 +605,8 @@ pub(crate) fn serve_each<S: Send + 'static>(
 #[cfg(unix)]
 pub fn run(o: Opts) -> io::Result<()> {
     let h = serve(o)?;
-    // 能作为旁路由的平台（Linux）：被 SIGTERM（`systemctl stop`、重装、`apt remove`）时停掉内核、还原，再退出。
-    // 被 SIGKILL 的接不住，卸载脚本另外收拾（`platform::linux::uninstall_script`）
+    // 能作为旁路由的平台（Linux）：被 SIGTERM（`systemctl stop`、重装、`apt remove`）时停掉内核再退出，阻断规则
+    // 留着（见 `Handle::close_gateway`）
     if h.0.o.gateway.is_some() {
         platform::on_exit(move || h.close_gateway());
     }
@@ -942,47 +942,47 @@ mod tests {
         assert_eq!(gateway::testing::tree(&fake.root), before);
     }
 
-    /// 服务被 SIGTERM（`systemctl stop`、重装、卸载）：还原后退出，之后不再打开
+    /// 服务被 SIGTERM（`systemctl stop`、重装、卸载）：停内核就退出，不还原——重装的这一会儿设备不能直连出去。
+    /// 阻断规则和记录留着，新服务接着用；之后不再打开、不再起内核。还原只走 `Stop` 和卸载脚本
     #[test]
-    fn closing_the_service_restores_the_gateway() {
-        let Some((_d, mut o)) = testing::start().map(|(_, o)| testing::opts(o.bin_dir)) else {
+    fn closing_the_service_keeps_the_block() {
+        let Some((d, mut o)) = testing::start().map(|(_, o)| testing::opts(o.bin_dir)) else {
             return;
         };
         let fake = gateway_lab(&mut o).fake;
-        let before = gateway::testing::tree(&fake.root);
         let sys = o.gateway.clone().unwrap();
         let backup = o.dir.join(GATEWAY_BACKUP);
         gateway::set(&sys, &backup, "eth0").unwrap();
+        let on = gateway::testing::tree(&fake.root);
+        let rules = fake.rules();
         let h = serve(o.clone()).unwrap();
         h.close_gateway();
         h.close_gateway();
-        assert_eq!(gateway::testing::tree(&fake.root), before);
-        assert!(fake.rules().is_empty() && !backup.exists());
+        assert_eq!(gateway::testing::tree(&fake.root), on);
+        assert_eq!(fake.rules(), rules);
+        assert!(backup.exists());
         let _stop = StopOnDrop(o.socket.clone());
         let port = free_port();
-        let e = err(start_gw(
-            &o.socket,
-            &mihomo_cfg(port, SECRET, true),
-            port,
-            Some("eth0"),
-        ));
+        let cfg = mihomo_cfg(port, SECRET, true);
+        let e = err(start_gw(&o.socket, &cfg, port, Some("eth0")));
         assert!(e.contains("退出"), "{e}");
-        assert!(!backup.exists() && fake.rules().is_empty());
         // 不带旁路由的也不起：服务要退出了
-        let e = err(start(
-            &o.socket,
-            "mihomo",
-            &mihomo_cfg(port, SECRET, true),
-            port,
-        ));
+        let e = err(start(&o.socket, "mihomo", &cfg, port));
         assert!(e.contains("退出"), "{e}");
         assert!(!status(&o.socket).0);
+        // 重装后的新服务
+        serve(Opts {
+            socket: d.path().join("new.sock"),
+            ..o
+        })
+        .unwrap();
+        assert_eq!(gateway::testing::tree(&fake.root), on);
+        assert_eq!(fake.rules(), rules);
     }
 
-    /// SIGTERM 来时还有一次 Start 没做完（还在起的 sing-box 会自己打开 `ip_forward`）：等它做完、停掉内核、
-    /// 等内核退出，才还原。先还原的话内核随后又开了转发，记录和规则却都没了，设备就直连出去了
+    /// SIGTERM 来时还有一次 Start 没做完：等它做完、停掉内核、等内核退出才返回（返回后进程就没了），阻断规则一直在
     #[test]
-    fn closing_stops_the_core_before_restoring() {
+    fn closing_stops_the_core_and_keeps_the_block() {
         let Some((_d, mut o)) = testing::start().map(|(_, o)| testing::opts(o.bin_dir)) else {
             return;
         };
@@ -992,7 +992,6 @@ mod tests {
             port: now,
         } = gateway_lab(&mut o);
         let root = fake.root.clone();
-        let before = gateway::testing::tree(&root);
         let backup = o.dir.join(GATEWAY_BACKUP);
         let h = serve(o.clone()).unwrap();
         let _stop = StopOnDrop(o.socket.clone());
@@ -1007,8 +1006,7 @@ mod tests {
             .unwrap();
         let closer = std::thread::spawn(move || h.close_gateway());
         std::thread::sleep(Duration::from_millis(300));
-        assert!(backup.exists(), "Start 没做完不还原");
-        assert_eq!(gateway::testing::get(&root, "net/ipv4/ip_forward"), "1");
+        assert!(!closer.is_finished(), "Start 没做完不返回");
         // 这时 Start 才走到打开旁路由：不再打开
         let e = s
             .start(&mut k, "mihomo", &cfg, port, SECRET, Some("eth0"))
@@ -1020,18 +1018,13 @@ mod tests {
 
         assert!(!api(port).alive(), "内核停了");
         assert!(!status(&o.socket).0);
-        assert_eq!(gateway::testing::tree(&root), before);
-        assert!(fake.rules().is_empty() && !backup.exists());
-        let dels: Vec<_> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(c, _)| c.contains(" rule del "))
-            .cloned()
-            .collect();
+        assert_eq!(gateway::testing::get(&root, "net/ipv4/ip_forward"), "1");
+        assert_eq!(fake.rules().len(), 4);
+        assert!(backup.exists());
+        let seen = seen.lock().unwrap();
         assert!(
-            !dels.is_empty() && dels.iter().all(|(_, up)| !up),
-            "内核停了才还原：{dels:?}"
+            seen.iter().all(|(c, _)| !c.contains(" rule del ")),
+            "{seen:?}"
         );
     }
 
@@ -1103,7 +1096,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // 要退出了：旁路由已经还原，记录就算还在（没还原成）也不再加规则
+        // 要退出了：记录还在也不再加规则
         h.close_gateway();
         gateway::set(&sys, &backup, "eth0").unwrap();
         fake.rules.lock().unwrap().clear();

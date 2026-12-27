@@ -8,7 +8,7 @@
 //! `exclude-interface`（见 `exclude`），那边的包落到这两条规则上。
 //! 停用倒着来：`ip_forward` 最先写回（写它会连带改每块网卡的 `forwarding` 和 `accept_redirects`），再把记下的
 //! 逐个写回（sing-box 会改 `rp_filter`、IPv6 转发、`accept_ra`，而且不还原），都成了才删记录，最后删规则。
-//! 内核自己退出时不还原：旁路由开着、内核没在跑就该断网（计划取舍 8）。
+//! 内核自己退出、服务退出（重装、`systemctl stop`）时不还原：旁路由开着、内核没在跑就该断网（计划取舍 8）。
 use crate::config::SIDE_TUN;
 use crate::store::write_private;
 use serde::{Deserialize, Serialize};
@@ -66,9 +66,10 @@ fn name_ok(n: &str) -> bool {
             .any(|c| c == '/' || c == ':' || c.is_whitespace() || c.is_control())
 }
 
-/// 网卡名能不能用：形状对、系统里有、不是 `all`、`default`、`lo`（挡了 `lo` 本机自己就上不了网）。网卡名来自调用方
+/// 网卡名能不能用：形状对、系统里有、不是 `all`、`default`、`lo`（挡了 `lo` 本机自己就上不了网），也不是内核自己的
+/// TUN（真网卡会全被排除、又不挡）。网卡名来自调用方
 pub fn check_dev(root: &Path, dev: &str) -> Result<(), String> {
-    if !name_ok(dev) || matches!(dev, "all" | "default" | "lo") {
+    if !name_ok(dev) || matches!(dev, "all" | "default" | "lo" | SIDE_TUN) {
         return Err(tr!("网卡名不合法", "Invalid network interface name").into());
     }
     if !root.join("net/ipv4/conf").join(dev).is_dir() {
@@ -403,7 +404,8 @@ pub fn others_in(nics: &Path, dev: &str) -> Result<Vec<String>, String> {
         })?;
     let nics: Vec<String> = entries
         .into_iter()
-        .filter(|e| e.path().is_dir())
+        // 挂在网桥、bond 上的（有 `master`）不列：内核看到的流量从上层网卡进来，而 `vnetN` 之类随虚拟机来来去去
+        .filter(|e| e.path().is_dir() && !e.path().join("master").exists())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| name_ok(n))
         .collect();
@@ -1217,11 +1219,12 @@ mod tests {
     #[test]
     fn bad_names_change_nothing() {
         let long = "abcdefghijklmnop";
-        let (_d, root, f, backup) = fake(&["eth0", long], true);
+        // 内核自己的 TUN 也不行：拿它当局域网网卡，真网卡全被排除、又不挡
+        let (_d, root, f, backup) = fake(&["eth0", long, SIDE_TUN], true);
         let before = tree(&root);
         for bad in [
             "", ".", "..", "../eth0", "eth0/", "a/b", "eth0:1", "eth 0", "eth0\n", "eth0\0", long,
-            "nope", "all", "default", "lo",
+            "nope", "all", "default", "lo", SIDE_TUN,
         ] {
             assert!(set(&f.sys(), &backup, bad).is_err(), "{bad:?}");
             assert!(check_dev(&root, bad).is_err(), "{bad:?}");
@@ -1231,6 +1234,16 @@ mod tests {
         }
         assert!(check_dev(&root, "eth0").is_ok());
         assert!(check_dev(&root, &long[..15]).is_err(), "系统里没有");
+    }
+
+    /// 挂在网桥、bond 上的（有 `master`）不列：流量从上层网卡进来，libvirt 的 `vnetN` 之类来来去去不该重起内核
+    #[test]
+    fn enslaved_nics_are_left_out() {
+        let (_d, root, f, _) = fake(&["eth0", "eth1", "vnet0", "br0", "wlan0"], true);
+        for n in ["eth0", "eth1", "vnet0"] {
+            std::fs::create_dir(nics_dir(&root).join(n).join("master")).unwrap();
+        }
+        assert_eq!(others(&f.sys(), "eth0").unwrap(), ["br0", "wlan0"]);
     }
 
     /// 有一步做不成：前面改过的还原，返回错误

@@ -1,14 +1,19 @@
 #!/bin/sh
 # 卸载应用时一并移除 TUN 服务（主设计 §8）。升级（$1 = upgrade）不动它。
 # 下面几行与 src/platform/linux.rs 的 uninstall_script 一致（有单测）。没有 systemd 的环境里失败也照常卸载。
-# 服务被强杀时旁路由的记录、阻断规则（9120、9121）和打开着的转发都还在：停服务之后，记录是这次开机的、
-# 原来没在转发就先把转发关回去，再删规则；关不回去、看不懂记录就留着规则（挡着是安全的一侧）
+# 服务停的时候不还原旁路由：记录、阻断规则（9120、9121）和打开着的转发都还在。停服务之后，记录是这次开机的
+# 就照它写回；原来没在转发就先把转发关回去，再删规则；关不回去、看不懂记录就留着规则（挡着是安全的一侧）
 if [ "$1" = remove ]; then
   systemctl disable --now cantabox-gui.service 2>/dev/null || true
   g='/opt/cantabox/gateway.json'; keep=
   if [ -f "$g" ] && grep -qF "\"boot\":\"$(cat '/proc/sys/kernel/random/boot_id' 2>/dev/null)\"" "$g"; then
     grep -qF '"ipv4/ip_forward":"1"' "$g" || { grep -qF '"ipv4/ip_forward":"0"' "$g" && echo 0 > '/proc/sys/net/ipv4/ip_forward'; } || keep=1
     if grep -qF '"ipv6/conf/all/forwarding":"0"' "$g"; then echo 0 > '/proc/sys/net/ipv6/conf/all/forwarding' || keep=1; fi
+    kv=$(grep -oE '"ipv[46]/conf/[^/"]+/[a-z_]+":"-?[0-9]+"' "$g")
+    { echo "$kv" | grep '/conf/all/'; echo "$kv" | grep '/conf/default/'; echo "$kv" | grep -vE '/conf/(all|default)/'; } |
+      while IFS='"' read -r _ key _ value _; do
+        if [ -f '/proc/sys/net'/"$key" ]; then echo "$value" > '/proc/sys/net'/"$key"; fi
+      done 2>/dev/null
   fi
   if [ -z "$keep" ]; then
     ip -4 rule del pref 9120 2>/dev/null || true; ip -6 rule del pref 9120 2>/dev/null || true
