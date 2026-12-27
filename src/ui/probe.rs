@@ -16,7 +16,7 @@ pub enum Latency {
 }
 
 /// 只经本地混合端口的客户端。每次新建：复用连接量出来的不是“打开一个网站要多久”
-fn agent(port: u16, timeout: Duration, redirects: u32) -> Option<ureq::Agent> {
+pub(super) fn agent(port: u16, timeout: Duration, redirects: u32) -> Option<ureq::Agent> {
     let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{port}")).ok()?;
     let config = ureq::Agent::config_builder()
         .proxy(Some(proxy))

@@ -14,6 +14,7 @@ mod rules;
 mod scripts;
 mod sets;
 mod settings;
+mod speed;
 mod subs;
 mod testpage;
 // 托盘的网速复用 `parse`、`speed`
