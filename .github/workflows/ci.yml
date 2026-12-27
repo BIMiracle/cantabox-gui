@@ -59,3 +59,12 @@ jobs:
           cargo test --locked -- --show-output >target/test.log 2>&1 || { cat target/test.log; exit 1; }
           cat target/test.log
           if grep -n '跳过' target/test.log; then echo "有测试跳过了，见上" >&2; exit 1; fi
+      # 旁路由：在网络命名空间里起真正的 TUN 服务，看系统开关、阻断规则、内核和服务被杀时是不是照样挡着。
+      # 只在自建的命名空间里动手；服务用固定的 /opt/cantabox，runner 上没装过
+      - name: 旁路由（网络命名空间）
+        if: runner.os == 'Linux'
+        # 两个内核 × rp_filter 两个值，多半的时间在等“应当不通”的连接超时
+        timeout-minutes: 15
+        run: |
+          cargo build --locked
+          sudo python3 scripts/test-gateway.py --service target/debug/cantabox-gui --kernels target/kernels

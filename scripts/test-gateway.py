@@ -4,9 +4,14 @@
 
 用法（要 root，只能在 Linux 上跑）：
   sudo python3 scripts/test-gateway.py --kernels <放着 mihomo 和 sing-box 的目录>
+  sudo python3 scripts/test-gateway.py --service <cantabox-gui 程序> --kernels <同上>
 
-全部在自己建的命名空间里，不碰机器原来的网络。内核进程里把 D-Bus 和 resolvectl 藏起来，
-免得 sing-tun 去改机器本身的 DNS。只用标准库。
+第一种直接起内核，系统开关和阻断规则由本脚本按设计来设。第二种（CI 用）起真正的 TUN 服务、按协议发
+`Start`、`Stop`，系统开关和阻断规则由服务设，另外看服务被 `kill -9`、收到 SIGTERM 时是不是照样挡着。
+
+网络全在自己建的命名空间里，不碰机器原来的网络。内核和服务进程里把 D-Bus 和 resolvectl 藏起来，
+免得 sing-tun 去改机器本身的 DNS。第二种要用服务固定的 `/opt/cantabox` 和 `/run/cantabox-gui.sock`，
+机器上已经装着的话直接退出、什么都不动。只用标准库。
 
 看谁是谁：主路由那边的服务器把“你是从哪个地址来的”回给客户端——
 10.77.0.2 说明经过了旁路由上的内核，10.77.0.10 说明设备的包被悄悄直连转发出去了。
@@ -17,6 +22,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -30,6 +36,9 @@ WLAN_GW_IP, WLAN_IP = "10.88.0.1", "10.88.0.2"
 CTL = ("127.0.0.1", 9090, "test-secret")
 PROCS = []
 FAILED = []
+# TUN 服务固定用的路径（`platform/linux.rs`）
+SVC_DIR, SVC_SOCKET = "/opt/cantabox", "/run/cantabox-gui.sock"
+SVC_UNIT = "/etc/systemd/system/cantabox-gui.service"
 
 # ---- 在命名空间里跑的小程序：服务器、客户端 ----
 SERVER = r"""
@@ -126,7 +135,7 @@ def say(ok, what, detail=""):
 def sh(*cmd, ns=None, check=True):
     if ns:
         cmd = ("ip", "netns", "exec", NS[ns], *cmd)
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if check and r.returncode:
         raise RuntimeError(f"{' '.join(cmd)}: {r.stdout}{r.stderr}".strip())
     return (r.stdout + r.stderr).strip()
@@ -225,6 +234,13 @@ def lab_down(keep):
         print(f"命名空间留着了：{', '.join(NS.values())}")
         return
     for n in NS.values():
+        # 命名空间是本脚本建的，里面的进程只能是它起的（服务被单独杀掉时内核会留下来）
+        for pid in sh("ip", "netns", "pids", n, check=False).split():
+            if pid.isdigit():
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         sh("ip", "netns", "del", n, check=False)
 
 
@@ -319,6 +335,25 @@ def singbox_config(filt="exclude"):
     }, indent=1)
 
 
+def tun_ready(kind, wait=30, alive=lambda: True):
+    """经控制接口等到内核的 TUN 建好"""
+    end = time.time() + wait
+    while time.time() < end:
+        if not alive():
+            return False
+        out = py("gw", HTTP, "/configs" if kind == "mihomo" else "/version", timeout=5)
+        try:
+            got = json.loads(out)
+        except ValueError:
+            got = {}
+        # mihomo 的控制接口先开、TUN 后建：要等 tun.enable 变 true；sing-box 应答就是都好了
+        if (got.get("tun", {}).get("enable") is True) if kind == "mihomo" else "version" in got:
+            time.sleep(0.5)
+            return True
+        time.sleep(0.3)
+    return False
+
+
 class Core:
     def __init__(self, kind, bins, work, filt="exclude"):
         self.kind, self.bins, self.work, self.n, self.p, self.filter = kind, bins, work, 0, None, filt
@@ -341,21 +376,7 @@ class Core:
         return self.ready()
 
     def ready(self, wait=30):
-        end = time.time() + wait
-        while time.time() < end:
-            if self.p.poll() is not None:
-                return False
-            out = py("gw", HTTP, "/configs" if self.kind == "mihomo" else "/version", timeout=5)
-            try:
-                got = json.loads(out)
-            except ValueError:
-                got = {}
-            # mihomo 的控制接口先开、TUN 后建：要等 tun.enable 变 true；sing-box 应答就是都好了
-            if (got.get("tun", {}).get("enable") is True) if self.kind == "mihomo" else "version" in got:
-                time.sleep(0.5)
-                return True
-            time.sleep(0.3)
-        return False
+        return tun_ready(self.kind, wait, alive=lambda: self.p.poll() is None)
 
     def tail(self, n=25):
         try:
@@ -402,6 +423,66 @@ def own_traffic_uses_core():
     say(bool(mine), "旁路由自己的连接经过内核", "" if mine else str(brief))
 
 
+# ---- 检查项：两种模式共用 ----
+def forwarding_checks(seen):
+    """内核在跑时（第 1–3 条）"""
+    # 1. 设备的 TCP、UDP 到“外网”
+    say(client("tcp", NET_IP, 7000) == f"tcp from {GW_IP}", "设备的 TCP 经过内核", client("tcp", NET_IP, 7000))
+    say(client("udp", NET_IP, 7000) == f"udp from {GW_IP}", "设备的 UDP 经过内核", client("udp", NET_IP, 7000))
+    # 2. DNS：设备把旁路由当 DNS
+    for kind in ("dns-udp", "dns-tcp"):
+        r = client(kind, GW_IP, 53)
+        say(r == NET_IP, f"设备向旁路由查 DNS（{kind[4:]}）", r)
+    # 3. 设备连旁路由本机的服务；旁路由自己上网
+    say(client("tcp", GW_IP, 2222) == f"tcp from {DEV_IP}", "设备连旁路由本机的服务", client("tcp", GW_IP, 2222))
+    say(client("tcp", NET_IP, 7000, ns="gw") == f"tcp from {GW_IP}", "旁路由自己上网", client("tcp", NET_IP, 7000, ns="gw"))
+    own_traffic_uses_core()
+    other_network(seen, "内核在跑时")
+
+
+def blocked_checks(seen, mark, when):
+    """第 4 条：没有内核时新连接和原来的 UDP 都不通，主路由也看不到设备的地址"""
+    time.sleep(1)
+    t, u = client("tcp", NET_IP, 7000), client("udp", NET_IP, 7000)
+    say(t.startswith("FAIL"), f"{when}设备的 TCP 不通", t)
+    say(u.startswith("FAIL"), f"{when}设备的 UDP 不通", u)
+    time.sleep(1)
+    leaked = [x for x in seen_since(seen, mark) if DEV_IP in x]
+    say(not leaked, "主路由没有看到设备的地址（没有悄悄直连）", ",".join(leaked))
+    route = sh("ip", "route", "get", NET_IP, ns="dev")
+    say(f"via {GW_IP}" in route, "设备的路由仍经过旁路由（没被重定向带走）", route.splitlines()[0])
+    other_network(seen, when)
+
+
+def restored_checks():
+    """第 5 条：内核回来，设备不用动"""
+    say(client("tcp", NET_IP, 7000) == f"tcp from {GW_IP}", "设备的 TCP 恢复", client("tcp", NET_IP, 7000))
+    say(client("udp", NET_IP, 7000) == f"udp from {GW_IP}", "设备的 UDP 恢复", client("udp", NET_IP, 7000))
+
+
+def unchanged_checks(before, rules_before):
+    """第 6 条：停用后系统开关和策略路由原样"""
+    time.sleep(0.5)
+    after, rules_after = sysctl_read("gw"), rules("gw")
+    diff = {k: (before.get(k), after.get(k)) for k in set(before) | set(after) if before.get(k) != after.get(k)}
+    say(not diff, "停用后系统开关与开始前相同", str(diff) if diff else "")
+    # 策略路由。sing-box 的自动重定向会在优先级 1 放一条指向随机表的规则，被 kill -9 后没人清（上游的行为，
+    # 那张表里没有出网的路由，不会直连），单独列出来，不算在“没还原”里
+    stray = re.compile(r"^1:\s+from all lookup \d{6,}$")
+    lines = lambda text: [x for x in text.splitlines() if x.strip() and not stray.match(x)]
+    left = [x for x in rules_after.splitlines() if stray.match(x)]
+    say(lines(rules_after) == lines(rules_before), "停用后策略路由与开始前相同",
+        "" if lines(rules_after) == lines(rules_before) else rules_after)
+    if left:
+        print(f"  被 kill -9 的内核留下 {len(left)} 条优先级 1 的规则（上游的行为，表里没有出网路由）")
+
+
+def switched(before, now):
+    changed = {k: (before.get(k), now.get(k)) for k in now if before.get(k) != now.get(k)}
+    print("  开着旁路由时变了的开关：" + (", ".join(f"{k} {a}→{b}" for k, (a, b) in sorted(changed.items())) or "没有"))
+
+
+# ---- 直接起内核 ----
 def scenario(kind, rp, bins, args):
     work = tempfile.mkdtemp(prefix="cbxgw-")
     print(f"\n=== {kind}，rp_filter={rp}，阻断规则={'有' if args.block else '无（反证：内核被杀后应当直连）'}")
@@ -415,64 +496,254 @@ def scenario(kind, rp, bins, args):
             print(core.tail())
             return
         forwarded = sysctl_read("gw")
-        # 1. 设备的 TCP、UDP 到“外网”
-        say(client("tcp", NET_IP, 7000) == f"tcp from {GW_IP}", "设备的 TCP 经过内核", client("tcp", NET_IP, 7000))
-        say(client("udp", NET_IP, 7000) == f"udp from {GW_IP}", "设备的 UDP 经过内核", client("udp", NET_IP, 7000))
-        # 2. DNS：设备把旁路由当 DNS
-        for kind2 in ("dns-udp", "dns-tcp"):
-            r = client(kind2, GW_IP, 53)
-            say(r == NET_IP, f"设备向旁路由查 DNS（{kind2[4:]}）", r)
-        # 3. 设备连旁路由本机的服务；旁路由自己上网
-        say(client("tcp", GW_IP, 2222) == f"tcp from {DEV_IP}", "设备连旁路由本机的服务", client("tcp", GW_IP, 2222))
-        say(client("tcp", NET_IP, 7000, ns="gw") == f"tcp from {GW_IP}", "旁路由自己上网", client("tcp", NET_IP, 7000, ns="gw"))
-        own_traffic_uses_core()
-        other_network(seen, "内核在跑时")
-        # 4. 内核被杀：新连接和原来的 UDP 都不通，主路由也看不到设备的地址
+        forwarding_checks(seen)
+        # 4. 内核被杀
         mark = len(seen_since(seen, 0))
         core.p.kill()
         core.p.wait()
-        time.sleep(1)
-        t, u = client("tcp", NET_IP, 7000), client("udp", NET_IP, 7000)
-        say(t.startswith("FAIL"), "内核被杀后设备的 TCP 不通", t)
-        say(u.startswith("FAIL"), "内核被杀后设备的 UDP 不通", u)
-        time.sleep(1)
-        leaked = [x for x in seen_since(seen, mark) if DEV_IP in x]
-        say(not leaked, "主路由没有看到设备的地址（没有悄悄直连）", ",".join(leaked))
-        route = sh("ip", "route", "get", NET_IP, ns="dev")
-        say(f"via {GW_IP}" in route, "设备的路由仍经过旁路由（没被重定向带走）", route.splitlines()[0])
-        other_network(seen, "内核被杀后")
-        # 5. 内核再起来：设备不用动
+        blocked_checks(seen, mark, "内核被杀后")
+        # 5. 内核再起来
         if say(core.start(), "内核重新起来"):
-            say(client("tcp", NET_IP, 7000) == f"tcp from {GW_IP}", "设备的 TCP 恢复", client("tcp", NET_IP, 7000))
-            say(client("udp", NET_IP, 7000) == f"udp from {GW_IP}", "设备的 UDP 恢复", client("udp", NET_IP, 7000))
+            restored_checks()
         else:
             print(core.tail())
         # 6. 停用：内核正常退出，系统开关还原
         stop(core.p)
         gw.off()
-        time.sleep(0.5)
-        after, rules_after = sysctl_read("gw"), rules("gw")
-        diff = {k: (before.get(k), after.get(k)) for k in set(before) | set(after) if before.get(k) != after.get(k)}
-        say(not diff, "停用后系统开关与开始前相同", str(diff) if diff else "")
-        # 6b. 策略路由。sing-box 的自动重定向会在优先级 1 放一条指向随机表的规则，被 kill -9 后没人清（上游的行为，
-        # 那张表里没有出网的路由，不会直连），单独列出来，不算在“没还原”里
-        stray = re.compile(r"^1:\s+from all lookup \d{6,}$")
-        lines = lambda text: [x for x in text.splitlines() if x.strip() and not stray.match(x)]
-        left = [x for x in rules_after.splitlines() if stray.match(x)]
-        say(lines(rules_after) == lines(rules_before), "停用后策略路由与开始前相同",
-            "" if lines(rules_after) == lines(rules_before) else rules_after)
-        if left:
-            print(f"  被 kill -9 的内核留下 {len(left)} 条优先级 1 的规则（上游的行为，表里没有出网路由）")
-        changed = {k: (before.get(k), forwarded.get(k)) for k in forwarded if before.get(k) != forwarded.get(k)}
-        print("  开着旁路由时变了的开关：" + (", ".join(f"{k} {a}→{b}" for k, (a, b) in sorted(changed.items())) or "没有"))
+        unchanged_checks(before, rules_before)
+        switched(before, forwarded)
     finally:
         lab_down(args.keep)
         shutil.rmtree(work, ignore_errors=True) if not args.keep else print(f"日志在 {work}")
 
 
+# ---- 经 TUN 服务（协议见 `src/service/mod.rs`：一个连接一行 JSON 请求、一行应答） ----
+def call(req, wait=10, show=True):
+    """应答原样解析；连不上、超时、解析不了都给 {"IoError": 说明}，不抛异常"""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(wait)
+    data = b""
+    try:
+        s.connect(SVC_SOCKET)
+        s.sendall(json.dumps(req).encode() + b"\n")
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        out = json.loads(data)
+    except (OSError, ValueError) as e:
+        out = {"IoError": f"{type(e).__name__}: {e}，收到 {data!r}"}
+    finally:
+        s.close()
+    if show:
+        name = req if isinstance(req, str) else next(iter(req))
+        print(f"  {name} → {data.decode(errors='replace').strip() or out}")
+    return out
+
+
+def answer(resp, kind):
+    """应答是这一种就给出里面的东西，不是给 None"""
+    return resp.get(kind) if isinstance(resp, dict) else None
+
+
+def service_config(kind):
+    """托盘发给服务的配置。旁路由的那几样（auto-redirect、网卡名、排除的网卡）由服务写"""
+    if kind != "mihomo":
+        return singbox_config("none")
+    return json.dumps({
+        "mixed-port": 7890, "mode": "rule", "log-level": "info", "ipv6": True,
+        "hosts": {"echo.test": NET_IP},
+        "dns": {"enable": True, "ipv6": False, "enhanced-mode": "normal", "nameserver": [MAIN_IP]},
+        "tun": {"enable": True, "stack": "system"},
+        "rules": ["MATCH,DIRECT"],
+    })
+
+
+class Service:
+    def __init__(self, work):
+        self.work, self.p, self.logs = work, None, []
+
+    def start(self):
+        log = os.path.join(self.work, f"service-{len(self.logs) + 1}.log")
+        self.logs.append(log)
+        self.p = background("gw", f"{SVC_DIR}/bin/cantabox-gui", "service", "--owner-uid", "0", log=log, wrap=True)
+        end, last = time.time() + 20, None
+        while time.time() < end and self.p.poll() is None:
+            last = call("Hello", 5, show=False)
+            if answer(last, "Hello"):
+                print(f"  服务起来了：{last}")
+                return True
+            time.sleep(0.2)
+        print(f"  服务没应答：{last}，退出码 {self.p.poll()}")
+        return False
+
+    def signal(self, sig):
+        """像 systemd（`KillMode=control-group`）那样发给服务和它起的内核。10 秒内服务没退给 False"""
+        try:
+            os.killpg(self.p.pid, sig)
+        except ProcessLookupError:
+            pass
+        try:
+            self.p.wait(10)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
+    def start_core(self, kind):
+        """发 `Start`，等到 TUN 建好。返回内核的 pid，没成给 None"""
+        req = {"Start": {"flavor": "mihomo" if kind == "mihomo" else "singbox", "config": service_config(kind),
+                         "port": CTL[1], "secret": CTL[2], "en": False, "gateway": "eth0"}}
+        got = answer(call(req, 90), "Started")
+        if not say(got is not None, "服务按 Start 起了内核"):
+            return None
+        # 实验室里没有防火墙，有提示就是认错了
+        say(got.get("note") is None, "没有多余的防火墙提示", got.get("note") or "")
+        if not say(tun_ready(kind), "内核起来了、TUN 建好了"):
+            return None
+        return got["pid"]
+
+
+def alive(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(") ", 1)[1][0] not in "ZX"
+    except OSError:
+        return False
+
+
+def kept(when):
+    """没有停用过：阻断规则、记录、转发开关都还在"""
+    missing = [f"ip {fam} 的 {pref}" for fam in ("-4", "-6") for pref in ("9120", "9121")
+               if not re.search(rf"^{pref}:", sh("ip", fam, "rule", "show", ns="gw"), re.M)]
+    say(not missing, f"{when}阻断规则还在", "没有 " + "、".join(missing) if missing else "")
+    say(os.path.exists(f"{SVC_DIR}/gateway.json"), f"{when}原值的记录还在")
+    forward = sysctl_read("gw").get("ipv4/ip_forward")
+    say(forward == "1", f"{when}没有把转发开关写回去", f"ip_forward={forward}")
+
+
+def dump(svc):
+    """出错时够定位的东西"""
+    files = [*svc.logs, f"{SVC_DIR}/mihomo/kernel.log", f"{SVC_DIR}/singbox/kernel.log", f"{SVC_DIR}/gateway.json"]
+    for path in files:
+        try:
+            tail = "".join(open(path, errors="replace").readlines()[-40:])
+        except OSError as e:
+            tail = str(e)
+        print(f"--- {path}\n{tail}")
+    for cmd in (("ip", "-4", "rule", "show"), ("ip", "-6", "rule", "show"), ("cat", "/proc/sys/net/ipv4/ip_forward"),
+                ("ip", "addr"), ("ip", "netns", "pids", NS["gw"])):
+        try:
+            out = sh(*cmd, ns=None if cmd[1] == "netns" else "gw", check=False)
+        except Exception as e:  # 查不出来也别盖掉原来的问题
+            out = str(e)
+        print(f"--- {' '.join(cmd)}\n{out}")
+
+
+def service_scenario(kind, rp, args):
+    work = tempfile.mkdtemp(prefix="cbxgw-")
+    print(f"\n=== 经 TUN 服务：{kind}，rp_filter={rp}")
+    seen = lab_up(work, rp)
+    svc = Service(work)
+    failed, done = len(FAILED), False
+    try:
+        for name in ("mihomo", "singbox"):
+            shutil.rmtree(f"{SVC_DIR}/{name}", ignore_errors=True)
+        if os.path.exists(f"{SVC_DIR}/gateway.json"):
+            os.remove(f"{SVC_DIR}/gateway.json")
+        # 新命名空间的 IPv4 开关照抄宿主机（装了 Docker 的机器 ip_forward 是 1）：按没开过转发的机器来
+        sysctl_write("gw", "ipv4/ip_forward", "0")
+        before, rules_before = sysctl_read("gw"), rules("gw")
+        if not say(svc.start(), "服务起来了"):
+            return
+        pid = svc.start_core(kind)
+        if pid is None:
+            return
+        forwarded = sysctl_read("gw")
+        forwarding_checks(seen)
+
+        print("  -- kill -9 内核")
+        mark = len(seen_since(seen, 0))
+        os.kill(pid, signal.SIGKILL)
+        blocked_checks(seen, mark, "内核被杀后")
+        status = answer(call("Status"), "Status")
+        say(bool(status) and not status["running"], "服务知道内核没了")
+        kept("内核被杀后")
+        pid = svc.start_core(kind)
+        if pid is None:
+            return
+        restored_checks()
+
+        print("  -- kill -9 服务")
+        mark = len(seen_since(seen, 0))
+        svc.signal(signal.SIGKILL)
+        blocked_checks(seen, mark, "服务被杀后")
+        kept("服务被杀后")
+        # systemd 会把它拉起来：起来本身不能放行，托盘接着发 Start
+        if not say(svc.start(), "服务重新起来"):
+            return
+        t = client("tcp", NET_IP, 7000)
+        say(t.startswith("FAIL"), "服务重新起来、还没有内核时设备仍不通", t)
+        kept("服务重新起来后")
+        pid = svc.start_core(kind)
+        if pid is None:
+            return
+        restored_checks()
+
+        print("  -- SIGTERM 服务（systemctl stop、重装）")
+        mark = len(seen_since(seen, 0))
+        say(svc.signal(signal.SIGTERM), "服务收到 SIGTERM 后按时退出")
+        say(not alive(pid), "服务停掉后内核也退了")
+        blocked_checks(seen, mark, "服务停掉后")
+        kept("服务停掉后")
+
+        print("  -- 重装后关掉旁路由（Stop）")
+        if not say(svc.start(), "服务再次起来"):
+            return
+        say(call("Stop", 30) == "Ok", "服务应答了 Stop")
+        unchanged_checks(before, rules_before)
+        say(not os.path.exists(f"{SVC_DIR}/gateway.json"), "停用后原值的记录删掉了")
+        switched(before, forwarded)
+        done = True
+    finally:
+        # 中途返回、抛异常也打出来：第一次在 CI 上跑挂了只有日志可看
+        if not done or len(FAILED) > failed:
+            dump(svc)
+        lab_down(args.keep)
+        shutil.rmtree(work, ignore_errors=True) if not args.keep else print(f"日志在 {work}")
+
+
+def install(program, kernels):
+    """按装好的样子摆进 `/opt/cantabox`。机器上已经有 CantaBox 的 TUN 服务就退出，绝不动别人装的"""
+    found = [p for p in (SVC_DIR, SVC_SOCKET, SVC_UNIT) if os.path.lexists(p)]
+    if found:
+        sys.exit(f"拒绝运行：{'、'.join(found)} 已经存在，这台机器上可能装着 CantaBox")
+    os.makedirs(os.path.dirname(SVC_DIR), exist_ok=True)
+    os.mkdir(SVC_DIR, 0o755)
+    try:
+        os.mkdir(f"{SVC_DIR}/bin", 0o755)
+        files = [(program, "cantabox-gui")] + [(os.path.join(kernels, n), n) for n in os.listdir(kernels)]
+        for src, name in files:
+            if os.path.isfile(src):
+                shutil.copy(src, f"{SVC_DIR}/bin/{name}")
+                os.chmod(f"{SVC_DIR}/bin/{name}", 0o755)
+    except BaseException:
+        uninstall()
+        raise
+
+
+def uninstall():
+    """只在 `install` 建过之后调"""
+    shutil.rmtree(SVC_DIR, ignore_errors=True)
+    try:
+        os.remove(SVC_SOCKET)
+    except FileNotFoundError:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--kernels", required=True, help="放着 mihomo 和 sing-box 的目录")
+    ap.add_argument("--service", metavar="程序", help="经这个 cantabox-gui 的 TUN 服务跑（会用 /opt/cantabox）")
     ap.add_argument("--only", choices=["mihomo", "sing-box"])
     ap.add_argument("--no-block", dest="block", action="store_false", help="不加阻断规则（反证用）")
     ap.add_argument("--filter", choices=["exclude", "include", "none"], default="exclude",
@@ -480,16 +751,26 @@ def main():
     ap.add_argument("--rp", type=int, nargs="*", default=[1, 2], help="旁路由上 rp_filter 的取值")
     ap.add_argument("--keep", action="store_true", help="不删命名空间和日志，方便查")
     args = ap.parse_args()
+    if args.service and (not args.block or args.filter != "exclude"):
+        ap.error("--no-block、--filter 是直接起内核时的反证，不能和 --service 一起用")
     if sys.platform != "linux" or os.geteuid() != 0:
         sys.exit("要在 Linux 上用 root 运行")
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(1))
+    if args.service:
+        install(args.service, args.kernels)
     try:
         for kind in ([args.only] if args.only else ["mihomo", "sing-box"]):
             for rp in args.rp:
-                scenario(kind.replace("-", "") if kind == "sing-box" else kind, rp, args.kernels, args)
+                kind_name = kind.replace("-", "") if kind == "sing-box" else kind
+                if args.service:
+                    service_scenario(kind_name, rp, args)
+                else:
+                    scenario(kind_name, rp, args.kernels, args)
     finally:
         lab_down(args.keep)
+        if args.service:
+            uninstall()
     print("\n全部通过" if not FAILED else f"\n有 {len(FAILED)} 项不对：{'；'.join(dict.fromkeys(FAILED))}")
     sys.exit(1 if FAILED else 0)
 
