@@ -1039,6 +1039,19 @@ fn reject_leftover(m: &mut Mapping) {
     }
 }
 
+/// 一条隧道交给内核的样子。服务那边 `harden` 也照它拼
+pub(crate) fn tunnel_value(t: &Tunnel) -> Value {
+    let mut out = Mapping::new();
+    let network: Vec<Value> = t.network.split('/').map(Value::from).collect();
+    out.insert("network".into(), network.into());
+    out.insert("address".into(), format!("{LOOPBACK}:{}", t.port).into());
+    out.insert("target".into(), t.target.clone().into());
+    if !t.proxy.is_empty() {
+        out.insert("proxy".into(), t.proxy.clone().into());
+    }
+    out.into()
+}
+
 /// 写入设置里的流量隧道。出口不在这份配置里的整条不写：内核见了不认识的名字，整份配置自检失败（实测 1.19.35）；
 /// 改成不带出口又会照规则走，可能直连
 fn set_tunnels(m: &mut Mapping, tunnels: &[Tunnel]) {
@@ -1052,17 +1065,7 @@ fn set_tunnels(m: &mut Mapping, tunnels: &[Tunnel]) {
     let list: Vec<Value> = tunnels
         .iter()
         .filter(|t| known(&t.proxy))
-        .map(|t| {
-            let mut out = Mapping::new();
-            let network: Vec<Value> = t.network.split('/').map(Value::from).collect();
-            out.insert("network".into(), network.into());
-            out.insert("address".into(), format!("{LOOPBACK}:{}", t.port).into());
-            out.insert("target".into(), t.target.clone().into());
-            if !t.proxy.is_empty() {
-                out.insert("proxy".into(), t.proxy.clone().into());
-            }
-            out.into()
-        })
+        .map(tunnel_value)
         .collect();
     if !list.is_empty() {
         m.insert("tunnels".into(), list.into());
