@@ -586,7 +586,6 @@ export component SettingsPage inherits VerticalLayout {
                                     : @tr("同一网络里的设备把网关和 DNS 填成这台电脑，就走代理")
                                     + "\n" + @tr("会一起打开 TUN；开关它会重启内核。内核没在跑时，这些设备上不了网")
                                     + (Bridge.gateway-address != "" ? "\n" + Bridge.gateway-address : "");
-                                error: Bridge.gateway-note;
                                 busy: Bridge.gateway-busy;
                                 at-least: Bridge.gateway-busy ? self.kept : 0px;
                                 focused: side.focused;
@@ -610,6 +609,18 @@ export component SettingsPage inherits VerticalLayout {
                                             Bridge.set-gateway(on);
                                         }
                                     }
+                                }
+                            }
+                            // 防火墙、IPv6 这类提示有两三行：放在整行下面，挤在开关旁边的右栏读不了
+                            if Bridge.gateway-note != "": HorizontalLayout {
+                                padding-left: Theme.inset;
+                                padding-right: Theme.inset;
+                                padding-bottom: 10px;
+                                Text {
+                                    text: Bridge.gateway-note;
+                                    color: Theme.bad;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
                                 }
                             }
                             if Bridge.gateway-nics.length > 1: Divider { }
