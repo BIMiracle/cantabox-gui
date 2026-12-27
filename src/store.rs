@@ -38,6 +38,10 @@ pub struct Settings {
     pub active: Option<String>,
     /// TUN 模式：内核改由 root 服务起（第三阶段 3a）。旧设置文件没有这个键，缺省关
     pub tun: bool,
+    /// 作为旁路由（只有 Linux，开着 TUN 时才生效）
+    pub gateway: bool,
+    /// 旁路由的局域网网卡，打开时记下（`Engine::pin_dev`）；不跟着默认路由走
+    pub gateway_dev: String,
     /// 老的那个全局脚本（`OLD_SCRIPT`）开着没有。应用内升级失败会退回旧版，旧版只认这个
     pub script: bool,
     /// 全局脚本，按运行顺序；None = 旧版写的设置。读用 `Store::scripts`，写用 `set_scripts`
@@ -155,6 +159,8 @@ impl Default for Settings {
             system_proxy: false,
             active: None,
             tun: false,
+            gateway: false,
+            gateway_dev: String::new(),
             script: false,
             scripts: None,
             theme: "dark".into(),
@@ -245,6 +251,17 @@ pub struct SubMeta {
     /// 规则页关掉的规则，sing-box 订阅用不上
     #[serde(default)]
     pub rules_off: Vec<RuleOff>,
+    /// 正文是节点链接转来的，数字是认不出、跳过了几条
+    #[serde(default)]
+    pub links: Option<u32>,
+}
+
+impl SubMeta {
+    /// 正文按 CantaBox 格式读：naive、snell 要拆给 sing-box。链接订阅的类型不跟着改，
+    /// 类型还决定 User-Agent，改了的话下次更新面板可能给出别的东西
+    pub fn superset(&self) -> bool {
+        self.kind == "cantabox" || self.links.is_some()
+    }
 }
 
 /// 停用的一条规则
@@ -294,6 +311,24 @@ pub struct RunInfo {
     /// 主内核跑在 TUN 服务（root）里：接管后的停止、重载都要经服务（3a 设计 §4.3）
     #[serde(default)]
     pub service: bool,
+    /// 主内核是作为旁路由起的：接管后据此判断要不要重起
+    #[serde(default)]
+    pub gateway: Option<SideRun>,
+}
+
+/// 起旁路由内核时本机的样子，变了就要重起内核。整个记下来，托盘不在时变了的接管后也看得出来
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SideRun {
+    /// 局域网那块网卡
+    pub dev: String,
+    /// 它的地址：上游的内核起来以后不再更新本机地址表
+    pub addrs: Vec<std::net::Ipv4Addr>,
+    /// 内核不接管的网卡（`service::gateway::exclude`），服务起内核时算的。多出来的网卡不在清单里，
+    /// 那边的设备能用上代理
+    pub others: Vec<String>,
+    /// 服务起内核时给的提示（防火墙挡着转发）：托盘重启接管内核后还要能看到
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Clone)]
@@ -411,6 +446,36 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
         .inspect_err(|_| drop(std::fs::remove_file(&tmp)))
 }
 
+/// 没有这个文件是 None
+fn read_if_exists(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+/// `text` 为 None = 删掉，本来就没有不算错
+fn write_or_remove(path: &Path, text: Option<&str>) -> io::Result<()> {
+    match text {
+        Some(text) => write_private(path, text.as_bytes()),
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// 脚本文件不存在时写一份原样返回的模板，`about` 是第一行的说明。已有的不动
+fn script_template(path: PathBuf, about: &str) -> io::Result<PathBuf> {
+    if !path.exists() {
+        let template =
+            format!("// {about}\nfunction main(config, profileName) {{\n  return config;\n}}\n");
+        // 脚本里可能写着节点口令
+        write_private(&path, template.as_bytes())?;
+    }
+    Ok(path)
+}
+
 impl Store {
     pub fn new(dir: PathBuf) -> io::Result<Store> {
         std::fs::create_dir_all(dir.join("subs"))?;
@@ -491,6 +556,7 @@ impl Store {
             let _ = std::fs::remove_file(self.dir.join("subs").join(id).with_extension(e));
         }
         let _ = self.write_override(Some(id), None);
+        let _ = self.write_sub_script(id, None);
     }
 
     pub fn script_path(&self) -> PathBuf {
@@ -553,15 +619,36 @@ impl Store {
     /// 脚本文件不存在时写一份原样返回的模板。已有的不动
     pub fn ensure_script(&self, id: &str) -> io::Result<PathBuf> {
         let path = self.script_file(id).ok_or(io::ErrorKind::InvalidInput)?;
-        if !path.exists() {
-            let template = trf!(
-                "// 全局脚本：改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效。\nfunction main(config, profileName) {{\n  return config;\n}}\n",
-                "// Global script: rewrites mihomo and CantaBox subscription configs; applies when saved.\nfunction main(config, profileName) {{\n  return config;\n}}\n"
-            );
-            // 脚本里可能写着节点口令
-            write_private(&path, template.as_bytes())?;
-        }
-        Ok(path)
+        let about = tr!(
+            "全局脚本：改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效。",
+            "Global script: rewrites mihomo and CantaBox subscription configs; applies when saved."
+        );
+        script_template(path, about)
+    }
+
+    /// 订阅自己的脚本：只改这一份订阅。和它的覆写放在一起，`list_subs` 只认 `.json`
+    pub fn sub_script_path(&self, id: &str) -> PathBuf {
+        self.dir.join("subs").join(format!("{id}.script.js"))
+    }
+
+    /// 没有这个文件、里面只有空白，都是 None：在编辑器里清空就是不要脚本了
+    pub fn read_sub_script(&self, id: &str) -> io::Result<Option<String>> {
+        let text = read_if_exists(&self.sub_script_path(id))?;
+        Ok(text.filter(|t| !t.trim().is_empty()))
+    }
+
+    /// `text` 为 None = 删掉
+    pub fn write_sub_script(&self, id: &str, text: Option<&str>) -> io::Result<()> {
+        write_or_remove(&self.sub_script_path(id), text)
+    }
+
+    /// 同 `ensure_script`
+    pub fn ensure_sub_script(&self, id: &str) -> io::Result<PathBuf> {
+        let about = tr!(
+            "订阅脚本：只改这一份订阅，排在全局脚本之后，保存后自动生效。",
+            "Subscription script: changes only this subscription, after the global scripts; applies when saved."
+        );
+        script_template(self.sub_script_path(id), about)
     }
 
     /// 覆写文件（第七阶段设计 §3.1）；`sub` 为 None 是全局那份
@@ -574,22 +661,12 @@ impl Store {
 
     /// 没有这个文件是 None
     pub fn read_override(&self, sub: Option<&str>) -> io::Result<Option<String>> {
-        match std::fs::read_to_string(self.override_path(sub)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            r => r.map(Some),
-        }
+        read_if_exists(&self.override_path(sub))
     }
 
     /// `text` 为 None = 删掉
     pub fn write_override(&self, sub: Option<&str>, text: Option<&str>) -> io::Result<()> {
-        let path = self.override_path(sub);
-        match text {
-            Some(text) => write_private(&path, text.as_bytes()),
-            None => match std::fs::remove_file(path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
-        }
+        write_or_remove(&self.override_path(sub), text)
     }
 
     /// 覆写文件不存在时写一份全是注释的模板。已有的不动
@@ -973,8 +1050,13 @@ mod tests {
     #[test]
     fn ensure_script_writes_template_once() {
         let (_d, s) = store();
-        for id in ["script", "0a1b2c3d"] {
-            let path = s.ensure_script(id).unwrap();
+        // `a1` 是订阅的编号：它的脚本是另一个入口
+        let ensure = |id: &str| match id {
+            "a1" => s.ensure_sub_script(id),
+            _ => s.ensure_script(id),
+        };
+        for id in ["script", "0a1b2c3d", "a1"] {
+            let path = ensure(id).unwrap();
             let script = crate::config::script::Script {
                 source: std::fs::read_to_string(&path).unwrap(),
                 profile: "s".into(),
@@ -990,7 +1072,7 @@ mod tests {
                 assert_eq!(mode & 0o077, 0);
             }
             std::fs::write(&path, "mine").unwrap();
-            s.ensure_script(id).unwrap();
+            ensure(id).unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine", "不能覆盖");
         }
         assert!(s.ensure_script("../x").is_err());
@@ -1102,6 +1184,7 @@ mod tests {
             starting: None,
             singbox: false,
             service: true,
+            gateway: None,
         })
         .unwrap();
         assert_eq!(s.load_run().unwrap().port, 9);

@@ -1,26 +1,63 @@
 //! 开关 TUN，装、卸、更新服务。授权框可能一直开着，都在引擎锁外等。
 use super::Engine;
 use crate::service::{self, Req, ServiceState};
-use std::sync::MutexGuard;
+use std::sync::{MutexGuard, TryLockError};
+
+/// 正在开关 TUN、装卸服务、换内核。要在拿引擎锁之前拿，放开引擎锁之后放
+pub(super) struct Toggling<'a> {
+    eng: &'a Engine,
+    _one: MutexGuard<'a, ()>,
+}
+
+impl Drop for Toggling<'_> {
+    /// 到这时内核没了的，是跟着旧服务停的，不管那次操作成没成：别让看护当成意外退出来报
+    fn drop(&mut self) {
+        let mut g = self.eng.g();
+        Engine::running(&mut g);
+        g.crashed = false;
+    }
+}
 
 impl Engine {
     /// 用户触发的开关在动内核之前就失败（取消授权、装不上、服务属于别人）：这些路径不经 `apply_locked`，
     /// 不记下来的话状态头看不到，只剩 stderr（从 Finder/launchd 启动时看不见）。
     /// 设计 §4.3/§4.5 要求“错误可见，不算悄悄退回”。取锁只为这一次赋值，调用时不能还持着引擎锁
-    fn note_error(&self, e: String) -> String {
+    pub(super) fn note_error(&self, e: String) -> String {
         self.g().error = Some(e.clone().into());
         e
     }
 
-    pub(super) fn toggle_guard(&self) -> Result<MutexGuard<'_, ()>, String> {
-        match self.toggling.try_lock() {
-            Ok(t) => Ok(t),
-            Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => Err(tr!(
-                "正在处理上一次 TUN 操作或内核更新",
-                "A TUN operation or a core update is still running"
-            )
-            .into()),
+    pub(super) fn toggle_guard(&self) -> Result<Toggling<'_>, String> {
+        let one = match self.toggling.try_lock() {
+            Ok(one) => one,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(tr!(
+                    "正在处理上一次 TUN 操作或内核更新",
+                    "A TUN operation or a core update is still running"
+                )
+                .into());
+            }
+        };
+        Ok(Toggling {
+            eng: self,
+            _one: one,
+        })
+    }
+
+    /// 要用服务之前：用不了就先装（旁路由也走这里）。授权框可能一直开着，所以在引擎锁外调
+    pub(super) fn ready_service(&self) -> Result<(), String> {
+        match service::state(&self.svc.socket) {
+            ServiceState::Ready => Ok(()),
+            ServiceState::OtherUser => Err(self.note_error(
+                tr!(
+                    "TUN 服务属于其他用户，不能使用，也不能重装",
+                    "The TUN service belongs to another user; it can be neither used nor reinstalled"
+                )
+                .into(),
+            )),
+            // 取消或失败原样返回，设置不变；错误记进状态头
+            _ => (self.svc.install)().map_err(|e| self.note_error(e)),
         }
     }
 
@@ -30,28 +67,35 @@ impl Engine {
     pub fn set_tun(&self, on: bool) -> Result<(), String> {
         let _t = self.toggle_guard()?;
         if on {
-            match service::state(&self.svc.socket) {
-                ServiceState::Ready => {}
-                ServiceState::OtherUser => {
-                    return Err(
-                        self.note_error(tr!("TUN 服务属于其他用户，不能使用，也不能重装", "The TUN service belongs to another user; it can be neither used nor reinstalled").into())
-                    );
-                }
-                // 取消或失败原样返回，设置不变；错误记进状态头
-                _ => (self.svc.install)().map_err(|e| self.note_error(e))?,
-            }
+            self.ready_service()?;
         }
         let mut g = self.g();
         let mut s = self.store.load_settings();
+        let was = self.side_on(&s);
         let prev = std::mem::replace(&mut s.tun, on);
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         if s.active.is_none() {
             // 有订阅时由 apply_locked 清；没有时也别让之前记下的错误（如取消授权）一直挂在状态头
             g.error = None;
+            self.release_side(&mut g);
             return Ok(());
+        }
+        if was && !on && !Self::running(&mut g) {
+            return self.turn_off_dead(&mut g);
         }
         // 开失败 → 非 TUN 的旧内核；关失败 → 旧的 TUN 配置
         self.apply_or_revert(&mut g, |s| s.tun = prev)
+    }
+
+    /// 应用内升级后第一次启动：装着的 TUN 服务协议对不上就起不了内核，开着 TUN 的人会一直直连。用户刚点完升级、
+    /// 人在电脑前，直接走一次“更新服务”（弹授权框）。只是版本旧的照常能用，不打扰
+    pub fn after_upgrade(&self) {
+        if self.store.load_settings().tun
+            && service::probe(&self.svc.socket) == (ServiceState::Outdated, false)
+            && let Err(e) = self.update_service()
+        {
+            self.note_error(e);
+        }
     }
 
     /// 先关 TUN（内核回到用户位置）再卸：应用失败也照卸，服务已死也要能卸（3a 设计 §4.5）。
@@ -224,6 +268,60 @@ mod tests {
         Some((sd, socket, l))
     }
 
+    /// 只回答 `Hello` 的服务：装着它的是别的版本的应用
+    #[cfg(unix)]
+    fn hello_only(proto: u32) -> (tempfile::TempDir, PathBuf) {
+        use std::io::{BufRead, Write};
+        let sd = tempfile::tempdir().unwrap();
+        let socket = sd.path().join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut line = String::new();
+                let _ = std::io::BufReader::new(&c).read_line(&mut line);
+                let hello = Resp::Hello {
+                    proto,
+                    version: "0.0.0".into(),
+                };
+                let _ = writeln!(c, "{}", serde_json::to_string(&hello).unwrap());
+            }
+        });
+        (sd, socket)
+    }
+
+    /// 应用内升级后第一次启动：开着 TUN、装着的服务协议对不上（内核起不来）才去更新服务（弹授权框）。
+    /// 只是版本旧的照常能用，不打扰
+    #[cfg(unix)]
+    #[test]
+    fn after_upgrade_updates_only_a_service_that_cannot_start_the_core() {
+        use crate::service::PROTO;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (tun, proto, installs) in [
+            (true, PROTO - 1, 1),
+            (false, PROTO - 1, 0),
+            (true, PROTO, 0),
+        ] {
+            let n = Arc::new(AtomicUsize::new(0));
+            let n2 = n.clone();
+            let (_sd, socket) = hello_only(proto);
+            let (_d, eng) = bare(ServiceCfg {
+                socket,
+                install: Box::new(move || {
+                    n2.fetch_add(1, Ordering::SeqCst);
+                    Err("用户取消".into())
+                }),
+                uninstall: Box::new(|| Ok(())),
+            });
+            let mut s = eng.store.load_settings();
+            s.tun = tun;
+            eng.store.save_settings(&s).unwrap();
+            eng.after_upgrade();
+            assert_eq!(n.load(Ordering::SeqCst), installs, "{tun} {proto}");
+            // 取消了要说得出来
+            assert_eq!(eng.status().error.is_some(), installs > 0, "{tun} {proto}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn set_tun_other_user_refuses_without_installing() {
@@ -279,6 +377,7 @@ mod tests {
                 port: free_port(),
                 secret: "s".into(),
                 en: false,
+                gateway: None,
             },
         );
         assert!(matches!(started, Ok(Resp::Started { .. })), "{started:?}");

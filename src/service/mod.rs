@@ -1,6 +1,7 @@
 //! TUN 服务（3a 设计 §4.1、§4.2）：root 的 LaunchDaemon，托盘经套接字让它启动、重载、停止内核。
 //! 一行一个 JSON，不带令牌：身份靠套接字权限（交给安装者、0600）加每个连接核对对端 euid。
 //! 这里是两头共用的协议和托盘这一头；服务那一头在 `server`。
+pub(crate) mod gateway;
 mod guard;
 mod harden;
 mod server;
@@ -31,7 +32,8 @@ use std::time::Duration;
 /// 6：过滤代理多放行单节点测速、节点集与规则集（7a）、内核内存（7d）；`harden` 放行局域网开关与单独的 HTTP、SOCKS 端口（7b）。
 /// 第七阶段的改动都算在这一版，不再加一
 /// 7：TUN 一律接管 IPv6（系统禁用了的除外）；sing-box 出站改成只放行认识的（`bridge` 能改路由表）；
-/// 拒绝靠 YAML 别名撑大的配置；写给 mihomo 的配置改成 JSON（重新输出 YAML 会丢引号）
+/// 拒绝靠 YAML 别名撑大的配置；写给 mihomo 的配置改成 JSON（重新输出 YAML 会丢引号）。
+/// Linux 旁路由（`Start.gateway`、`Started.note`，都带缺省值）也算在这一版：7 发布前加的，不再加一
 pub const PROTO: u32 = 7;
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -47,8 +49,12 @@ pub enum Req {
         /// 报错用英文。服务进程读不到用户的设置，随请求带过来
         #[serde(default)]
         en: bool,
+        /// 作为旁路由（只有 Linux）：局域网那块网卡的名字。服务打开转发、挡住没进 TUN 的转发流量，
+        /// 局域网入口只开在这块网卡上（见 `gateway`）
+        #[serde(default)]
+        gateway: Option<String>,
     },
-    /// 仅 mihomo：sing-box 没有可用的热重载，托盘改发 `Start`
+    /// 仅 mihomo：sing-box 没有可用的热重载，托盘改发 `Start`。旁路由沿用在跑的内核的
     Reload {
         config: String,
         #[serde(default)]
@@ -68,6 +74,9 @@ pub enum Resp {
     },
     Started {
         pid: u32,
+        /// 起来了但有话要说：旁路由时防火墙挡着转发（`gateway::problem`），或停用旁路由时没还原成
+        #[serde(default)]
+        note: Option<String>,
     },
     /// 不含密钥。没在跑时 `pid`、`port` 为 0
     Status {
@@ -92,6 +101,8 @@ pub struct Opts {
     pub no_tun: bool,
     /// 改系统 DNS 用（`platform::dns_tool`）；None = 这个平台不改
     pub dns: Option<sysdns::Run>,
+    /// 旁路由要动的系统（`platform::gateway`）；None = 这个平台不能作为旁路由
+    pub gateway: Option<gateway::Sys>,
 }
 
 impl std::fmt::Debug for Opts {
@@ -270,6 +281,7 @@ pub mod testing {
             owner: std::fs::metadata(d.path()).unwrap().uid().to_string(),
             no_tun: true,
             dns: None,
+            gateway: None,
         };
         (d, o)
     }
@@ -304,7 +316,7 @@ pub mod testing {
                             port: 1,
                         },
                     ),
-                    Req::Start { .. } => ("Start", Resp::Started { pid: 1 }),
+                    Req::Start { .. } => ("Start", Resp::Started { pid: 1, note: None }),
                     Req::Reload { .. } => ("Reload", Resp::Ok),
                     Req::Stop => ("Stop", Resp::Ok),
                 };
@@ -320,6 +332,11 @@ pub mod testing {
     /// `bin_dir` = 真实 mihomo 所在目录（`CANTABOX_MIHOMO` 或 spikes/relay/bin）；找不到返回 None，
     /// 调用方跳过（同现有测试）。sing-box 要在同一目录，用到它的测试自己检查
     pub fn start() -> Option<(tempfile::TempDir, Opts)> {
+        start_with(|_| {})
+    }
+
+    /// 同 `start`，起服务前再改一下选项（旁路由的测试换上假的系统、换掉内核）
+    pub fn start_with(edit: impl FnOnce(&mut Opts)) -> Option<(tempfile::TempDir, Opts)> {
         let m = std::env::var_os("CANTABOX_MIHOMO")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -327,7 +344,10 @@ pub mod testing {
             });
         match m.parent() {
             Some(dir) if dir.join(Flavor::Mihomo.exe()).is_file() => {
-                Some(serve_in(dir.to_path_buf()))
+                let (d, mut o) = opts(dir.to_path_buf());
+                edit(&mut o);
+                serve(o.clone()).unwrap();
+                Some((d, o))
             }
             _ => {
                 eprintln!("跳过：找不到 mihomo（设置 CANTABOX_MIHOMO，文件名须为 mihomo）");

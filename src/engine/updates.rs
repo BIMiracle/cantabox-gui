@@ -186,7 +186,9 @@ impl Engine {
         // 与开关 TUN、更新服务不能交叠：都可能弹授权框
         let _t = self.toggle_guard()?;
         let job = upgrade::install(kind, &file, &rel, self.store.dir())?;
-        Ok(upgrade::hand_over(&job)?)
+        upgrade::hand_over(&job)?;
+        self.handed_over.store(true, Relaxed);
+        Ok(())
     }
 
     /// 上次升级没成、退回来了：显示在设置页
@@ -1020,6 +1022,10 @@ sleep 1"#;
         let u = up(helper, b"new", true);
         assert!(u.eng.status().can_upgrade);
         u.eng.upgrade().unwrap();
+        assert!(
+            u.eng.handed_over.load(Relaxed),
+            "交出去了，退出时旁路由才留着"
+        );
         assert_eq!(std::fs::read_to_string(&u.target).unwrap(), "new");
         let job = std::fs::read_to_string(u.d.path().join("job.json")).unwrap();
         assert!(job.contains(r#""version":"99.0.0""#), "{job}");

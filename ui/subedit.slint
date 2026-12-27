@@ -100,12 +100,12 @@ export component SubEditor inherits VerticalLayout {
                 }
             }
             FormItem {
-                title: @tr("订阅地址或本地文件（留空不改）");
+                title: @tr("订阅地址、节点链接或本地文件（留空不改）");
                 HorizontalLayout {
                     spacing: 8px;
                     Input {
                         horizontal-stretch: 1;
-                        label: @tr("订阅地址或本地文件");
+                        label: @tr("订阅地址、节点链接或本地文件");
                         placeholder: @tr("现为：{}", Bridge.editing.host);
                         text <=> Bridge.edit-url;
                         accepted => { root.save(); }

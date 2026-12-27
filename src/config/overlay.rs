@@ -172,16 +172,18 @@ pub enum Match {
     Domain,
     Suffix,
     Ip,
+    /// 程序名（不带路径）
+    Process,
 }
 
-/// 能不能当规则的去向。内核按逗号切规则、去掉每段两边的空格，加引号也没用（实测），
+/// 能不能当规则的去向或程序名。内核按逗号切规则、去掉每段两边的空格，加引号也没用（实测），
 /// 名字里有这些的写不进规则
 pub fn usable_target(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.contains(|c| c == ',' || unprintable(c))
 }
 
 /// U+2028/2029 在 YAML 里算换行
-fn unprintable(c: char) -> bool {
+pub fn unprintable(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
@@ -206,6 +208,13 @@ pub fn rule_line(m: Match, value: &str, target: &str) -> Result<String, String> 
                 // no-resolve：不能为了比这一条规则去解析所有域名
                 IpAddr::V4(ip) => Ok(format!("IP-CIDR,{ip}/32,{target},no-resolve")),
                 IpAddr::V6(ip) => Ok(format!("IP-CIDR6,{ip}/128,{target},no-resolve")),
+            };
+        }
+        Match::Process => {
+            // 中间可以有空格（`Google Chrome Helper`），别的限制和去向一样
+            return match value.len() <= 253 && usable_target(value) {
+                true => Ok(format!("PROCESS-NAME,{value},{target}")),
+                false => Err(bad()),
             };
         }
         Match::Domain => "DOMAIN",
@@ -545,7 +554,7 @@ mod tests {
 
     #[test]
     fn rule_line_cases() {
-        use Match::{Domain, Ip, Suffix};
+        use Match::{Domain, Ip, Process, Suffix};
         for (m, value, target, want) in [
             (
                 Domain,
@@ -577,6 +586,19 @@ mod tests {
                 "REJECT",
                 "IP-CIDR6,2001:db8::1/128,REJECT,no-resolve",
             ),
+            // 程序名中间可以有空格和括号
+            (
+                Process,
+                "Google Chrome Helper",
+                "PROXY",
+                "PROCESS-NAME,Google Chrome Helper,PROXY",
+            ),
+            (
+                Process,
+                "Code Helper (Renderer)",
+                "DIRECT",
+                "PROCESS-NAME,Code Helper (Renderer),DIRECT",
+            ),
         ] {
             assert_eq!(rule_line(m, value, target).unwrap(), want);
         }
@@ -602,6 +624,13 @@ mod tests {
             (Domain, "a.example", ""),
             (Domain, "a.example", "a\u{7}b"),
             (Domain, "a.example", "a\u{2028}b"),
+            // 逗号会拆开规则行；两端的空格内核会去掉，写了也匹配不上
+            (Process, "a,b", "PROXY"),
+            (Process, "", "PROXY"),
+            (Process, " a", "PROXY"),
+            (Process, "a\n", "PROXY"),
+            (Process, long.as_str(), "PROXY"),
+            (Process, "curl", "a,b"),
         ] {
             let e = rule_line(m, value, target);
             assert!(e.is_err(), "{value:?} {target:?}: {e:?}");

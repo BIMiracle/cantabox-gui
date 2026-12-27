@@ -6,14 +6,13 @@
 //! 输出一律是“解析后重新序列化”的结果：我们检查的就是内核读到的，数字写法（`010` 之类）、
 //! 重复键这类解析器差异在重新序列化后不复存在。
 use crate::config::{
-    LAN_V4, LOOPBACK, STRIPPED, block_easytier, check_size, clean_tun, clean_tun_inbound,
-    drop_provider_paths, expand_merge, reject_endpoint_inbound, sanitize_singbox, set_listen,
-    to_mihomo,
+    LAN_V4, LOOPBACK, RunParams, STRIPPED, block_easytier, check_size, clean_tun,
+    clean_tun_inbound, drop_provider_paths, expand_merge, reject_endpoint_inbound,
+    sanitize_singbox, set_listen, to_mihomo,
 };
 use crate::kernel::Flavor;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::Value;
-use std::net::Ipv4Addr;
 use std::path::{Component, Path};
 
 /// 控制端口与三个入口端口必须 ≥ 1024：root 能绑特权端口（设计 §4.2）
@@ -37,19 +36,13 @@ pub fn check_control(port: u16, secret: &str) -> Result<(), String> {
 }
 
 /// 服务端强制覆盖（设计 §5）：删字段、强制监听面、校验端口与路径、tun/入站按白名单重建。
-/// `port`、`secret` 是服务自己与内核约定的控制接口，`lan`、`no_ipv6` 是服务自己查到的，配置里写的一律不算。
-pub fn harden(
-    f: Flavor,
-    config: &str,
-    port: u16,
-    secret: &str,
-    lan: &[Ipv4Addr],
-    no_ipv6: bool,
-) -> Result<String, String> {
-    check_control(port, secret)?;
+/// `p` 全由服务自己定：控制接口是服务与内核约定的，局域网地址、网卡、IPv6 是服务自己查到的，旁路由按请求给，
+/// 配置里写的一律不算。
+pub fn harden(f: Flavor, config: &str, p: &RunParams) -> Result<String, String> {
+    check_control(p.controller_port, &p.secret)?;
     match f {
-        Flavor::Mihomo => mihomo(config, port, secret, lan),
-        Flavor::SingBox => singbox(config, port, secret, no_ipv6),
+        Flavor::Mihomo => mihomo(config, p),
+        Flavor::SingBox => singbox(config, p),
     }
 }
 
@@ -62,8 +55,9 @@ fn path_inside(p: &str) -> bool {
 }
 
 // ponytail: 字段清单来自 macOS 实测，Linux/Windows 只按文档补了 `iptables`、`external-controller-pipe`（见 `STRIPPED`），
-// 没在这两个平台上实测过有没有别的会写文件或监听的键；有真机后对着内核文档与源码再过一遍
-fn mihomo(config: &str, port: u16, secret: &str, addrs: &[Ipv4Addr]) -> Result<String, String> {
+// 没在这两个平台上实测过有没有别的会写文件或监听的键；升级路径：对着内核文档与源码再过一遍
+fn mihomo(config: &str, p: &RunParams) -> Result<String, String> {
+    let (port, secret) = (p.controller_port, p.secret.as_str());
     check_size(config)?;
     let mut v: Value = serde_yaml_ng::from_str(config).map_err(|e| {
         trf!(
@@ -126,7 +120,7 @@ fn mihomo(config: &str, port: u16, secret: &str, addrs: &[Ipv4Addr]) -> Result<S
     // 只有开着的 tun 才按白名单留下；harden 自己不会把 TUN 打开
     match m.get("tun").and_then(Value::as_mapping) {
         Some(t) if t.get("enable") == Some(&Value::Bool(true)) => {
-            let t = clean_tun(t);
+            let t = clean_tun(t, p.side_router());
             m.insert("tun".into(), t.into());
         }
         _ => {
@@ -136,7 +130,7 @@ fn mihomo(config: &str, port: u16, secret: &str, addrs: &[Ipv4Addr]) -> Result<S
 
     // 局域网开关是用户的选择，只收布尔值；听在哪由服务写
     let lan = m.get("allow-lan") == Some(&Value::Bool(true));
-    set_listen(m, lan, addrs);
+    set_listen(m, lan, &p.lan);
     m.insert(
         "external-controller".into(),
         format!("127.0.0.1:{port}").into(),
@@ -145,7 +139,10 @@ fn mihomo(config: &str, port: u16, secret: &str, addrs: &[Ipv4Addr]) -> Result<S
     to_mihomo(&v)
 }
 
-fn singbox(config: &str, port: u16, secret: &str, no_ipv6: bool) -> Result<String, String> {
+fn singbox(config: &str, p: &RunParams) -> Result<String, String> {
+    let (port, secret) = (p.controller_port, p.secret.as_str());
+    // 入口只能整个听 0.0.0.0：旁路由时只听本机，同 `build_singbox`
+    let lan_ok = !p.gateway;
     let v: J = serde_json::from_str(config).map_err(|e| {
         trf!(
             "配置不是合法 JSON：{e}",
@@ -178,7 +175,7 @@ fn singbox(config: &str, port: u16, secret: &str, no_ipv6: bool) -> Result<Strin
         }
         seen.push(kind);
         let mut o = match kind {
-            "tun" => match clean_tun_inbound(i, no_ipv6) {
+            "tun" => match clean_tun_inbound(i, p.no_ipv6, p.side_router()) {
                 J::Object(o) => o,
                 _ => Map::new(), // clean_tun_inbound 总返回对象
             },
@@ -188,7 +185,7 @@ fn singbox(config: &str, port: u16, secret: &str, no_ipv6: bool) -> Result<Strin
                     "listen_port of the {kind} inbound"
                 );
                 let p = user_port(&what, i.get("listen_port").and_then(J::as_u64))?;
-                let lan = i.get("listen").and_then(J::as_str) == Some(LAN_V4);
+                let lan = lan_ok && i.get("listen").and_then(J::as_str) == Some(LAN_V4);
                 let mut o = Map::new();
                 o.insert("type".into(), kind.into());
                 o.insert("listen".into(), if lan { LAN_V4 } else { LOOPBACK }.into());
@@ -252,6 +249,7 @@ mod tests {
     use crate::store::Settings;
     use serde_json::{Value as J, json};
     use serde_yaml_ng::Value;
+    use std::net::Ipv4Addr;
 
     const PORT: u16 = 12345;
     const SECRET: &str = "sek";
@@ -262,19 +260,19 @@ mod tests {
     }
 
     fn hm(input: &str) -> Value {
-        y(&harden(Mihomo, input, PORT, SECRET, &LAN, false).unwrap())
+        y(&harden(Mihomo, input, &params()).unwrap())
     }
 
     fn hm_err(input: &str) -> String {
-        harden(Mihomo, input, PORT, SECRET, &LAN, false).unwrap_err()
+        harden(Mihomo, input, &params()).unwrap_err()
     }
 
     fn hs(input: &str) -> J {
-        serde_json::from_str(&harden(SingBox, input, PORT, SECRET, &LAN, false).unwrap()).unwrap()
+        serde_json::from_str(&harden(SingBox, input, &params()).unwrap()).unwrap()
     }
 
     fn hs_err(input: &str) -> String {
-        harden(SingBox, input, PORT, SECRET, &LAN, false).unwrap_err()
+        harden(SingBox, input, &params()).unwrap_err()
     }
 
     #[test]
@@ -383,14 +381,28 @@ proxies: []
             assert_eq!(hm(&format!("{key}: 7891"))[key], 7891);
         }
         assert!(
-            harden(Mihomo, "mixed-port: 7890", 80, SECRET, &LAN, false)
-                .unwrap_err()
-                .contains("1024")
+            harden(
+                Mihomo,
+                "mixed-port: 7890",
+                &RunParams {
+                    controller_port: 80,
+                    ..params()
+                }
+            )
+            .unwrap_err()
+            .contains("1024")
         );
         assert!(
-            harden(SingBox, "{}", 80, SECRET, &LAN, false)
-                .unwrap_err()
-                .contains("1024")
+            harden(
+                SingBox,
+                "{}",
+                &RunParams {
+                    controller_port: 80,
+                    ..params()
+                }
+            )
+            .unwrap_err()
+            .contains("1024")
         );
         // 没写 mixed-port 不算错（托盘总会写，但服务不替它补）
         assert!(hm("proxies: []").get("mixed-port").is_none());
@@ -442,7 +454,7 @@ proxies: []
     fn easytier_nodes_are_blocked() {
         let both = |sub: &str| {
             let tray = config::build(sub, &tun(true), &params());
-            [tray, harden(Mihomo, sub, PORT, SECRET, &LAN, false)]
+            [tray, harden(Mihomo, sub, &params())]
         };
         for sub in [
             "proxies: [{name: a, type: easytier}]",
@@ -557,15 +569,7 @@ proxies: []
             out["proxy-groups"][0],
             y("{type: select, proxies: [a], name: PROXY}")
         );
-        let text = harden(
-            Mihomo,
-            "x: &b {k: v}\ny: {<<: *b}\n",
-            PORT,
-            SECRET,
-            &LAN,
-            false,
-        )
-        .unwrap();
+        let text = harden(Mihomo, "x: &b {k: v}\ny: {<<: *b}\n", &params()).unwrap();
         assert!(!text.contains("<<"), "{text}");
 
         // 顶层合并键带 listeners
@@ -593,32 +597,57 @@ proxies: []
     #[test]
     fn rejects_bad_params_and_garbage() {
         assert!(
-            harden(Mihomo, "proxies: []", 1023, SECRET, &LAN, false)
-                .unwrap_err()
-                .contains("1024")
+            harden(
+                Mihomo,
+                "proxies: []",
+                &RunParams {
+                    controller_port: 1023,
+                    ..params()
+                }
+            )
+            .unwrap_err()
+            .contains("1024")
         );
         assert!(
-            harden(Mihomo, "proxies: []", PORT, "", &LAN, false)
-                .unwrap_err()
-                .contains("密钥")
+            harden(
+                Mihomo,
+                "proxies: []",
+                &RunParams {
+                    secret: String::new(),
+                    ..params()
+                }
+            )
+            .unwrap_err()
+            .contains("密钥")
         );
         assert!(
-            harden(SingBox, "{}", PORT, "", &LAN, false)
-                .unwrap_err()
-                .contains("密钥")
+            harden(
+                SingBox,
+                "{}",
+                &RunParams {
+                    secret: String::new(),
+                    ..params()
+                }
+            )
+            .unwrap_err()
+            .contains("密钥")
         );
-        assert!(harden(Mihomo, "proxies: []", 1024, SECRET, &LAN, false).is_ok());
+        assert!(
+            harden(
+                Mihomo,
+                "proxies: []",
+                &RunParams {
+                    controller_port: 1024,
+                    ..params()
+                }
+            )
+            .is_ok()
+        );
         for bad in ["- a", "5", "", "x: [", "~"] {
-            assert!(
-                harden(Mihomo, bad, PORT, SECRET, &LAN, false).is_err(),
-                "{bad:?}"
-            );
+            assert!(harden(Mihomo, bad, &params()).is_err(), "{bad:?}");
         }
         for bad in ["[]", "5", "", "{", "null", "\"x\""] {
-            assert!(
-                harden(SingBox, bad, PORT, SECRET, &LAN, false).is_err(),
-                "{bad:?}"
-            );
+            assert!(harden(SingBox, bad, &params()).is_err(), "{bad:?}");
         }
     }
 
@@ -737,7 +766,7 @@ proxies: []
             (tray(false), 2),
             // 开 TUN 时多一条 DNS 劫持，也不能排在前面
             (tray(true), 3),
-            (harden(SingBox, sub, PORT, SECRET, &LAN, false).unwrap(), 2),
+            (harden(SingBox, sub, &params()).unwrap(), 2),
         ] {
             let v: J = serde_json::from_str(&body).unwrap();
             assert_eq!(v["route"]["rules"][0], block, "{body}");
@@ -761,7 +790,16 @@ proxies: []
             controller_port: PORT,
             secret: SECRET.into(),
             lan: LAN.into(),
-            no_ipv6: false,
+            ..Default::default()
+        }
+    }
+
+    /// 旁路由的机器多半还有一块接外网的网卡
+    fn gw(on: bool) -> RunParams {
+        RunParams {
+            gateway: on,
+            other_nics: vec!["ppp0".into(), "wlan0".into()],
+            ..params()
         }
     }
 
@@ -772,8 +810,8 @@ proxies: []
         }
     }
 
-    /// 托盘会发给服务的配置：TUN、局域网、单独端口的全部组合
-    fn tray_configs() -> Vec<(Flavor, String, String)> {
+    /// 托盘会发给服务的配置：TUN、局域网、单独端口、旁路由的全部组合
+    fn tray_configs() -> Vec<(Flavor, String, String, bool)> {
         let rp = crate::config::relay::RelayParams {
             port: 4567,
             password: "pw".into(),
@@ -795,8 +833,17 @@ proxies: []
         }"#;
         let wg = r#"{"endpoints": [{"type": "wireguard", "address": ["10.0.0.2/32"], "private_key": "kCWoTaz88Jga2t4faL/OoVxSs2CotZhVMxTB73oF8Hk=", "peers": []}], "outbounds": [{"type": "direct", "tag": "d"}]}"#;
         let mut all = Vec::new();
-        for bits in 0..8 {
+        for bits in 0..16 {
             let (tun, lan, ports) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            // 旁路由只在开着 TUN 时有
+            let gateway = bits & 8 != 0;
+            if gateway && !tun {
+                continue;
+            }
+            let params = || RunParams {
+                gateway,
+                ..gw(gateway)
+            };
             let s = Settings {
                 tun,
                 allow_lan: lan,
@@ -816,8 +863,9 @@ proxies: []
             ] {
                 all.push((
                     f,
-                    format!("{name} tun={tun} lan={lan} ports={ports}"),
+                    format!("{name} tun={tun} lan={lan} ports={ports} gateway={gateway}"),
                     config,
+                    gateway,
                 ));
             }
         }
@@ -833,14 +881,86 @@ proxies: []
 
     #[test]
     fn own_configs_pass_unchanged() {
-        for (f, name, input) in tray_configs() {
-            let out = harden(f, &input, PORT, SECRET, &LAN, false)
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (f, name, input, gateway) in tray_configs() {
+            let out = harden(f, &input, &gw(gateway)).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(parsed(f, &out), parsed(f, &input), "{name} 被改动");
+            assert_eq!(harden(f, &out, &gw(gateway)).unwrap(), out, "{name} 不幂等");
+        }
+    }
+
+    /// 要不要接管转发来的流量按请求定，配置里写的不算
+    #[test]
+    fn gateway_follows_the_request() {
+        let m = |config: &str, gateway| {
+            y(&harden(Mihomo, config, &gw(gateway)).unwrap())["tun"].clone()
+        };
+        let s = |config: &str, gateway| -> J {
+            let out = harden(SingBox, config, &gw(gateway)).unwrap();
+            serde_json::from_str::<J>(&out).unwrap()["inbounds"][0].clone()
+        };
+        for extra in ["", ", auto-redirect: true", ", auto-redirect: false"] {
+            let config = format!("tun: {{enable: true{extra}}}");
+            assert!(m(&config, false).get("auto-redirect").is_none(), "{extra}");
+            assert_eq!(m(&config, true)["auto-redirect"], true, "{extra}");
+        }
+        for extra in [
+            "",
+            r#", "auto_redirect": true"#,
+            r#", "auto_redirect": false"#,
+        ] {
+            let config = format!(r#"{{"inbounds": [{{"type": "tun"{extra}}}]}}"#);
+            assert!(s(&config, false).get("auto_redirect").is_none(), "{extra}");
+            assert_eq!(s(&config, true)["auto_redirect"], true, "{extra}");
+        }
+        // 没开 TUN 的，请求说是旁路由也不替它开
+        assert!(m("proxies: []", true).is_null());
+        assert!(s("{}", true).is_null());
+
+        // 旁路由时 TUN 的名字由服务定（排除清单靠它认出内核自己的），别的时候不写
+        let named = "tun: {enable: true, device: tun7}";
+        let named_sb = r#"{"inbounds": [{"type": "tun", "interface_name": "tun7"}]}"#;
+        assert!(m(named, false).get("device").is_none());
+        assert_eq!(m(named, true)["device"], "cbxtun");
+        assert!(s(named_sb, false).get("interface_name").is_none());
+        assert_eq!(s(named_sb, true)["interface_name"], "cbxtun");
+
+        // 内核只接管选定的网卡：排除清单是服务算的，配置里写的（排除、只接管哪些）都不算
+        let others = serde_json::to_value(gw(true).other_nics).unwrap();
+        let config = "tun: {enable: true, include-interface: [eth0], exclude-interface: [eth9]}";
+        for gateway in [false, true] {
+            let t = serde_json::to_value(m(config, gateway)).unwrap();
+            assert!(t.get("include-interface").is_none(), "{t}");
             assert_eq!(
-                harden(f, &out, PORT, SECRET, &LAN, false).unwrap(),
-                out,
-                "{name} 不幂等"
+                t.get("exclude-interface"),
+                gateway.then_some(&others),
+                "{t}"
+            );
+        }
+        let config = r#"{"inbounds": [{"type": "tun", "include_interface": ["eth0"], "exclude_interface": "eth9"}]}"#;
+        for gateway in [false, true] {
+            let t = s(config, gateway);
+            assert!(t.get("include_interface").is_none(), "{t}");
+            assert_eq!(
+                t.get("exclude_interface"),
+                gateway.then_some(&others),
+                "{t}"
+            );
+        }
+    }
+
+    /// 旁路由时 sing-box 的入口只听本机：它只能整个听 0.0.0.0，拨号、VPN、容器的网卡一样够得着。
+    /// 也不能绑在选定的网卡上（`bind_interface` 是 `SO_BINDTODEVICE`）：本机自己连 127.0.0.1 走的是 `lo`，会被拒。
+    /// 配置里写的听哪不算
+    #[test]
+    fn gateway_keeps_singbox_entries_off_other_nics() {
+        let config = r#"{"inbounds": [{"type": "mixed", "listen": "0.0.0.0", "listen_port": 7890, "bind_interface": "eth0"}]}"#;
+        for (gateway, want) in [(false, LAN_V4), (true, LOOPBACK)] {
+            let out: J =
+                serde_json::from_str(&harden(SingBox, config, &gw(gateway)).unwrap()).unwrap();
+            assert_eq!(
+                out["inbounds"][0],
+                json!({"type": "mixed", "listen": want, "listen_port": 7890}),
+                "{gateway}"
             );
         }
     }
@@ -864,17 +984,22 @@ proxies: []
         if mihomo.is_none() || singbox.is_none() {
             eprintln!("部分跳过：找不到内核（设置 CANTABOX_MIHOMO / CANTABOX_SINGBOX）");
         }
-        for (f, name, input) in tray_configs() {
+        for (f, name, input, gateway) in tray_configs() {
             let Some(bin) = (match f {
                 Mihomo => &mihomo,
                 SingBox => &singbox,
             }) else {
                 continue;
             };
+            // sing-box 在别的系统上自检就拒绝 `auto_redirect`
+            if gateway && f == SingBox && !cfg!(target_os = "linux") {
+                continue;
+            }
             let cfg = dir
                 .path()
                 .join(format!("{f:?}-{}.cfg", name.replace(' ', "_")));
-            std::fs::write(&cfg, harden(f, &input, PORT, SECRET, &LAN, false).unwrap()).unwrap();
+            let out = harden(f, &input, &gw(gateway)).unwrap();
+            std::fs::write(&cfg, out).unwrap();
             crate::kernel::check(f, bin, dir.path(), &cfg)
                 .unwrap_or_else(|e| panic!("{name}: {}", e.why));
         }
@@ -918,7 +1043,7 @@ proxies: []
             "\u{feff}a: 1",
             "a: \u{0}",
         ] {
-            let _ = harden(Mihomo, body, PORT, SECRET, &LAN, false);
+            let _ = harden(Mihomo, body, &params());
         }
         // 别名炸弹：展开之前就拒绝（`config::check_size`）。序列化库自己只按事件数的 100 倍限制展开次数，拦不住第二个
         let (x, a) = ("x,".repeat(1000), "*a,".repeat(1000));
@@ -929,7 +1054,7 @@ proxies: []
             let refs = vec![format!("*a{}", i - 1); 10].join(", ");
             bomb += &format!("a{i}: &a{i} [{refs}]\n");
         }
-        assert!(harden(Mihomo, &bomb, PORT, SECRET, &LAN, false).is_err());
+        assert!(harden(Mihomo, &bomb, &params()).is_err());
         for body in [
             r#"{"inbounds": {}}"#,
             r#"{"inbounds": "x"}"#,
@@ -956,7 +1081,7 @@ proxies: []
             "{\"a\": 1, \"a\": 2}",
             "\u{feff}{}",
         ] {
-            let _ = harden(SingBox, body, PORT, SECRET, &LAN, false);
+            let _ = harden(SingBox, body, &params());
         }
     }
 }

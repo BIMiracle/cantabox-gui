@@ -13,6 +13,7 @@ mod engine;
 mod hotkey;
 mod ipc;
 mod kernel;
+mod links;
 mod platform;
 mod portable;
 mod service;

@@ -259,7 +259,7 @@ pub fn reduce_motion() -> bool {
 
 /// 标题栏跟着选的外观走：原生标题栏默认跟系统，会和界面撞色。选了跟随就还给系统，
 /// 不还的话系统切换时我们也收不到通知（报来的一直是上次定的那个）。须在事件循环启动后调用。
-// ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统：没有机器验证
+// ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统；要跟着变再给它单写一份
 #[cfg(target_os = "macos")]
 pub fn set_chrome(theme: &str) {
     use objc2::MainThreadMarker;
@@ -523,6 +523,11 @@ pub fn dns_tool() -> Option<crate::service::sysdns::Run> {
             ))
         }
     }))
+}
+
+/// 旁路由只做 Linux（计划取舍 7）
+pub fn gateway() -> Option<crate::service::gateway::Sys> {
+    None
 }
 
 /// plist 或服务目录在就算注册过（安装失败会留下空目录，见 `platform::registered`）。两处都是 root 建的、人人可读

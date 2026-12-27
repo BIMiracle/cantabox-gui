@@ -41,6 +41,17 @@ pub struct Status {
     pub mode_switch: bool,
     /// TUN 设置值（不是内核此刻的位置；开关失败时已改回）
     pub tun: bool,
+    /// 旁路由开关和局域网网卡的设置值（没打开过是空的）
+    #[serde(default)]
+    pub gateway: bool,
+    #[serde(default)]
+    pub gateway_dev: String,
+    /// 旁路由时要告诉用户的话：防火墙挡着转发、主路由在分发 IPv6、系统开关没还原成
+    #[serde(default)]
+    pub gateway_note: Option<String>,
+    /// 在用的旁路由网卡的地址：别的设备网关和 DNS 填它。没在用是空的
+    #[serde(default)]
+    pub gateway_addrs: Vec<std::net::Ipv4Addr>,
     pub service: ServiceState,
     /// 全局脚本，按运行顺序
     #[serde(default)]
@@ -48,7 +59,7 @@ pub struct Status {
     /// 配置换过几次。脚本、覆写存了盘会自动应用，窗口靠它知道规则要重读
     #[serde(default)]
     pub applied: u64,
-    /// 全局覆写、当前订阅自己的覆写上次出错原因（第七阶段设计 §3.1）
+    /// 全局覆写、当前订阅自己的覆写或脚本上次出错原因（第七阶段设计 §3.1）
     pub override_error: Option<String>,
     pub sub_override_error: Option<String>,
     pub import: Option<PendingImport>,
@@ -179,6 +190,8 @@ impl Engine {
             }
         });
         let scripts = scripts.collect();
+        let gateway_note = self.side_note(&g);
+        let gateway_addrs = self.side_addrs(&g);
         Status {
             running,
             error: g.error.as_ref().map(|e| localize(&e.why)),
@@ -213,6 +226,10 @@ impl Engine {
                 .map(|r| (r.api.port, r.api.secret.clone())),
             mode_switch: !running || g.mode_switch,
             tun: s.tun,
+            gateway: s.gateway,
+            gateway_dev: s.gateway_dev,
+            gateway_note,
+            gateway_addrs,
             service,
             scripts,
             applied: g.applied,

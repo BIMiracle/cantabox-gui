@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, CopyButton, Escape, IconButton, Icons, Label, Muted, RowTools, Segment, Segmented, Input, Switch } from "widgets.slint";
+import { AppButton, Card, CopyButton, Escape, IconButton, Icons, Label, Muted, RowTools, Segment, Segmented, Select, Input, Switch } from "widgets.slint";
 import { Bridge, BackupRow } from "bridge.slint";
 
 /// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野。
@@ -567,6 +567,93 @@ export component SettingsPage inherits VerticalLayout {
                                             if (!Bridge.lan-busy) { lan-row.kept = lan-row.height; }
                                             Bridge.set-allow-lan(on);
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if Bridge.router: Heading { text: @tr("旁路由"); }
+                    if Bridge.router: Card {
+                        VerticalLayout {
+                            padding: 1px;
+                            side-row := SettingRow {
+                                property <length> kept;
+                                property <bool> can-copy: Bridge.gateway-copy != "";
+                                property <bool> on-copy;
+                                changed can-copy => { if (!self.can-copy && self.on-copy) { self.on-copy = false; side.focus(); } }
+                                title: @tr("作为旁路由");
+                                note: Bridge.gateway-busy ? @tr("正在应用…")
+                                    : @tr("同一网络里的设备把网关和 DNS 填成这台电脑，就走代理")
+                                    + "\n" + @tr("会一起打开 TUN；开关它会重启内核。内核没在跑时，这些设备上不了网")
+                                    + (Bridge.gateway-address != "" ? "\n" + Bridge.gateway-address : "");
+                                busy: Bridge.gateway-busy;
+                                at-least: Bridge.gateway-busy ? self.kept : 0px;
+                                focused: side.focused;
+                                reveal(y, h) => { root.show(y, h); }
+                                if self.can-copy: CopyButton {
+                                    label: @tr("复制这台电脑的地址");
+                                    changed focused => {
+                                        side-row.on-copy = self.focused;
+                                        if (self.focused) { side-row.show-self(); }
+                                    }
+                                    take => { Bridge.gateway-copy }
+                                    copied => { Bridge.done(@tr("已复制 {}", Bridge.gateway-copy)); }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    side := Switch {
+                                        label: @tr("作为旁路由");
+                                        checked: Bridge.gateway;
+                                        toggled(on) => {
+                                            if (!Bridge.gateway-busy) { side-row.kept = side-row.height; }
+                                            Bridge.set-gateway(on);
+                                        }
+                                    }
+                                }
+                            }
+                            // 防火墙、IPv6 这类提示有两三行：放在整行下面，挤在开关旁边的右栏读不了
+                            if Bridge.gateway-note != "": HorizontalLayout {
+                                padding-left: Theme.inset;
+                                padding-right: Theme.inset;
+                                padding-bottom: 10px;
+                                Text {
+                                    text: Bridge.gateway-note;
+                                    color: Theme.bad;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            if Bridge.gateway-nics.length > 1: Divider { }
+                            if Bridge.gateway-nics.length > 1: nic-row := SettingRow {
+                                property <bool> on-apply;
+                                title: @tr("局域网网卡");
+                                note: @tr("别的设备接在哪个网络就选哪块；换网卡会重启内核");
+                                focused: nic.focused || (Bridge.gateway && self.on-apply);
+                                reveal(y, h) => { root.show(y, h); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    nic := Select {
+                                        width: 160px;
+                                        label: @tr("局域网网卡");
+                                        model: Bridge.gateway-nics;
+                                        current-value <=> Bridge.gateway-nic;
+                                    }
+                                }
+                                // 开着时换网卡要点一下：下拉框有焦点时滚轮、方向键都会换选项，而换走网卡会让原网卡
+                                // 那边的设备直连。TUN 关着时换网卡会顺手把 TUN 打开，先打开 TUN 再换
+                                if Bridge.gateway: VerticalLayout {
+                                    alignment: center;
+                                    AppButton {
+                                        changed focused => {
+                                            nic-row.on-apply = self.focused;
+                                            if (self.focused) { nic-row.show-self(); }
+                                        }
+                                        height: 32px;
+                                        text: @tr("应用");
+                                        label: @tr("应用局域网网卡");
+                                        enabled: Bridge.tun && !Bridge.gateway-busy
+                                            && Bridge.gateway-nic != Bridge.gateway-applied-nic;
+                                        clicked => { Bridge.apply-gateway-nic(); }
                                     }
                                 }
                             }

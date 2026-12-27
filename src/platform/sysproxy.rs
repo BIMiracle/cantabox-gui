@@ -1,5 +1,4 @@
 //! 三平台开关系统代理（设计 §9）。HTTP、HTTPS、SOCKS 都指向 mixed-port。
-//! 开关只在 macOS 上验证过；Windows 与 Linux 分支没在真机上跑过。
 //! `bypass` 是用户加的绕过名单（`store::check_bypass` 校验过），接在缺省的后面。
 use crate::store::write_private;
 use std::cell::Cell;
@@ -603,7 +602,7 @@ fn kde_ours(cmd: KdeCmd, port: u16) -> Option<bool> {
     ])
 }
 
-/// `cmd` 是参数，理由同 `macos_set`。键名与格式对过 KDE 与 Chromium 的源码，没在真机上跑过
+/// `cmd` 是参数，理由同 `macos_set`。键名与格式对过 KDE 与 Chromium 的源码
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn kde_set(
     cmd: KdeCmd,

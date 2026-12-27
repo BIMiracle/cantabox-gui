@@ -105,7 +105,8 @@ fn sub_url(raw: &str) -> Option<String> {
     // 协议统一成小写：和手填的同一个地址才比得上（`Engine::same_sub` 按原文比）
     let at = url.find("://")?;
     url[..at].make_ascii_lowercase();
-    // 确认框里显示的是 `host_of`，要和真正去连的是同一个
+    // 确认框里显示的是 `host_of`，要和真正去连的是同一个。`#` 后面藏着节点链接的也挡在这里：
+    // 解析器不看 `#` 后面，`host_of` 给的却是“粘贴的链接”
     let uri: ureq::http::Uri = url.parse().ok()?;
     let host = uri.host().filter(|h| !h.is_empty())?;
     (host == host_of(&url)).then_some(url)
@@ -215,6 +216,14 @@ mod tests {
             "http://secret.example",
             "",
             &long,
+            // 节点链接能手动粘贴，网页发来的不行：不能直接往里塞节点
+            "clash://install-config?url=ss://secret@a.example:1",
+            "clash://install-config?url=naive%2Bhttps%3A%2F%2Fsecret%40a.example",
+            "cantabox://install-config?url=vmess%3A%2F%2Fsecret",
+            "sing-box://import-remote-profile?url=trojan%3A%2F%2Fsecret%40a.example%3A1",
+            // 藏在 `#` 后面的：解析器丢掉这一段，不校验里面有什么
+            "clash://install-config?url=https%3A%2F%2Fa.example%2F%23%0Ass%3A%2F%2Fsecret%40a.example%3A1",
+            "clash://install-config?url=https%3A%2F%2Fa.example%2F%23%20ss%3A%2F%2Fsecret%40a.example%3A1",
         ] {
             let e = parse(link).unwrap_err();
             assert!(!e.is_empty() && !e.contains("secret"), "{link}: {e}");

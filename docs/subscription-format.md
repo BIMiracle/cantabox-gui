@@ -24,6 +24,7 @@ proxies:
     psk: shared-psk
     userkey: alice-key
     version: 4
+    cantabox-relay: true     # 可选：没有 userkey、版本 6 的 snell 也交给 sing-box
 ```
 
 - `quic` 与 `udp-over-tcp` 互不相关：前者决定怎么连服务器，后者决定能不能转发应用的 UDP。sing-box 的 naive 入站两样都支持；CantaBox 的 naive 入站带 TLS，已经在同一端口开了 QUIC，但防火墙要放行该端口的 UDP。
@@ -31,6 +32,7 @@ proxies:
 - `quic` 不写时，应用的 UDP 优先走 QUIC，不通再降级为 HTTP/2 上的 UDP over TCP；TCP 固定走 HTTP/2，不受 UDP 被封、限速的影响。sing-box 的 naive 没有原生的 UDP over QUIC（看过 1.14.10 源码，两端都只有 UoT 封装），所以“走 QUIC”是 UoT 封装跑在 QUIC 连接里：避开了 TCP，但同一个 UDP 会话内仍按顺序、丢包会重传。写 `true` 时全走 QUIC 且不会退回，UDP 被封锁的网络里会直接连不上。
 - 证书一律校验，不提供跳过选项，与 CantaBox 现有做法一致。
 - `cantabox` 大于客户端认识的版本时，提示升级客户端，不猜着解析。这个键在交给 mihomo 之前去掉。
+- snell 缺省仍由 mihomo 处理，只有带 `userkey` 的版本 4、5 交给 sing-box（mihomo 只在版本 6 认 `userkey`）。节点写了 `cantabox-relay: true` 时版本 4、5、6 都交给 sing-box；版本 1–3 sing-box 不支持，写了也仍由 mihomo 处理。节点链接转来的 snell 版本 4–6 自动带上它。
 - 新增类型只能写在 `proxies` 里。`proxy-providers` 由 mihomo 自己下载，客户端看不到里面的节点，v1 不支持在其中使用。新增类型也不支持 `dialer-proxy`，写了就报错，不悄悄忽略。
 - 现有 Clash 客户端读不了这种格式：实测 mihomo 1.19.35 遇到一个 `type: naive` 就拒绝整份配置。所以面板必须把它作为单独的格式输出，不能混进现有 Clash 订阅。
 
@@ -43,4 +45,6 @@ proxies:
 | naive `quic`、`congestion-controller` | `quic`、`quic_congestion_control`；没写 `quic` 时另加一个 QUIC 出站和 `urltest` 组，只给 UDP 用 |
 | naive `udp-over-tcp` | `udp_over_tcp`（没写按 true，写 `false` 才不加） |
 | snell `version` 4 或 5 | `version: 4` |
-| snell `obfs-opts.mode`、`obfs-opts.host` | `obfs_mode`、`obfs_host` |
+| snell `version` 6 | `version: 6` |
+| snell `obfs-opts.mode`、`obfs-opts.host`（版本 4、5） | `obfs_mode`、`obfs_host` |
+| snell `mode`（版本 6） | `mode` |

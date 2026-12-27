@@ -4,8 +4,10 @@ use super::{Engine, Inner, now, said};
 use crate::deeplink::Import;
 use crate::i18n::localize;
 use crate::kernel::Flavor;
+use crate::links;
 use crate::store::{SubMeta, random_hex};
 use crate::subscription;
+use crate::ui::model::usage;
 use serde::{Deserialize, Serialize};
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
@@ -69,6 +71,19 @@ fn check_body(kind: &str, body: &str) -> Result<(), String> {
         "singbox" => subscription::check_singbox(body),
         _ => subscription::check_clash(body),
     }
+}
+
+/// 拉来的正文能不能用；是节点链接就转成配置。返回要存的正文和 `SubMeta.links`
+fn accept(kind: &str, body: String) -> Result<(String, Option<u32>), String> {
+    // sing-box 订阅不转：转出来的是 Clash 配置，让 `check_singbox` 说换类型
+    if kind != "singbox"
+        && let Some(text) = links::text(&body)
+    {
+        let c = links::convert(&text)?;
+        return Ok((c.yaml, Some(c.skipped)));
+    }
+    check_body(kind, &body)?;
+    Ok((body, None))
 }
 
 /// `name` 没人用就是它，有就在后面加编号
@@ -180,9 +195,11 @@ impl Engine {
             expire: None,
             selected: Default::default(),
             rules_off: vec![],
+            links: None,
         };
         let f = subscription::fetch(&m.url, &self.ua(&m), self.proxy_port())?;
-        check_body(&m.kind, &f.body)?;
+        let (body, links) = accept(&m.kind, f.body)?;
+        m.links = links;
         let typed = typed && !m.name.is_empty();
         if m.name.is_empty() {
             m.name = f
@@ -203,7 +220,7 @@ impl Engine {
             m.name = unused_name(&m.name, &taken);
         }
         self.store
-            .save_sub(&m, Some(&f.body))
+            .save_sub(&m, Some(&body))
             .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"))?;
         Ok(Added::New(m.id))
     }
@@ -311,7 +328,7 @@ impl Engine {
             .find_sub(id)
             .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
         let f = subscription::fetch(&old.url, &self.ua(&old), self.proxy_port())?;
-        check_body(&old.kind, &f.body)?;
+        let (body, links) = accept(&old.kind, f.body)?;
         let mut g = self.g();
         // 拉取期间可能被改过或删掉：以现在的为准
         let cur = self
@@ -328,12 +345,13 @@ impl Engine {
         m.updated_at = now();
         m.interval_h = f.interval_h.unwrap_or(m.interval_h);
         m.error = None;
+        m.links = links;
         (m.used, m.total, m.expire) = (
             f.used.or(m.used),
             f.total.or(m.total),
             f.expire.or(m.expire),
         );
-        self.save_and_apply(&mut g, &cur, &m, &f.body)
+        self.save_and_apply(&mut g, &cur, &m, &body)
     }
 
     /// 存下新的元数据和正文；是当前订阅就应用，内核不接受则换回原来的
@@ -391,7 +409,7 @@ impl Engine {
                 .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"));
         }
         let f = subscription::fetch(&wanted.url, &self.ua(&wanted), self.proxy_port())?;
-        check_body(&wanted.kind, &f.body)?;
+        let (body, links) = accept(&wanted.kind, f.body)?;
         let mut g = self.g();
         // 节点选择等以现在的为准
         let cur = self
@@ -404,8 +422,9 @@ impl Engine {
         m.error = None;
         // 换了来源，下发值和用量重新算
         m.interval_h = f.interval_h.unwrap_or(24);
+        m.links = links;
         (m.used, m.total, m.expire) = (f.used, f.total, f.expire);
-        self.save_and_apply(&mut g, &cur, &m, &f.body)
+        self.save_and_apply(&mut g, &cur, &m, &body)
     }
 
     pub fn activate(&self, id: &str) -> Result<(), String> {
@@ -471,18 +490,69 @@ impl Engine {
                 at.is_none_or(|t| Instant::now() >= *t)
             };
             // 前面的可能拉了很久，这期间它也许已经手动更新过或删了，以现在的为准
-            if !retry_ok || !self.find_sub(&id).is_some_and(|m| due(&m, now())) {
+            let Some(m) = self.find_sub(&id) else {
+                continue;
+            };
+            let told = format!("{id}/update");
+            if m.error.is_none() {
+                self.got_worse(told.clone(), 0); // 更新成过，手动的、编辑时拉的也算：再没成又要说
+            }
+            if !retry_ok || !due(&m, now()) {
                 continue;
             }
-            let r = self.update_sub(&id);
-            let mut g = self.g();
-            if let Err(e) = r {
-                let e = subscription::hide_urls(&e);
-                eprintln!("cantabox-gui: 自动更新订阅失败: {e}");
-                let again = Instant::now() + Duration::from_secs(600);
-                g.retry_update_at.insert(id, again);
-            } else {
-                g.retry_update_at.remove(&id);
+            let Err(e) = self.update_sub(&id) else {
+                self.g().retry_update_at.remove(&id);
+                continue;
+            };
+            let e = subscription::hide_urls(&e);
+            eprintln!("cantabox-gui: 自动更新订阅失败: {e}");
+            let mut g = self.g(); // 见 `usage_due`
+            // 拉的时候用户把它删了、改了、自己更新过，就不再到期：没成是因为这个，不用说
+            let still = self.find_sub(&id).filter(|m| due(m, now()));
+            if let Some(m) = still
+                && self.got_worse(told, 1)
+            {
+                let title = trf!(
+                    "订阅“{}”没能自动更新",
+                    "Subscription “{}” could not be updated automatically",
+                    m.name
+                );
+                self.alert(&title, &e);
+            }
+            let again = Instant::now() + Duration::from_secs(600);
+            g.retry_update_at.insert(id, again);
+        }
+    }
+
+    /// 流量快用完、快到期，每变重一级说一次，和订阅页用同一套标准。托盘接在 `update_due` 后面调
+    pub fn usage_due(&self) {
+        let now = now();
+        // 删订阅、恢复备份都拿着这把锁：不会给列出来之后刚删掉的发通知、留下记录
+        let _g = self.g();
+        let subs = self.store.list_subs();
+        {
+            let mut c = self.chores();
+            let all = c.saved.told.len();
+            // 看文件在不在，不看列表：这一次读不出来的也还在
+            let dir = self.store.dir().join("subs");
+            let kept = |key: &str| {
+                let id = key.split('/').next().unwrap_or_default();
+                let file = dir.join(id).with_extension("json");
+                file.try_exists().unwrap_or(true)
+            };
+            c.saved.told.retain(|key, _| kept(key));
+            if c.saved.told.len() != all {
+                self.save_chores(&c);
+            }
+        }
+        for m in subs {
+            for (what, u) in [
+                ("traffic", usage(m.used, m.total, None, now)),
+                ("expire", usage(None, None, m.expire, now)),
+            ] {
+                if self.got_worse(format!("{}/{what}", m.id), u.level) {
+                    self.alert(&trf!("订阅“{}”", "Subscription “{}”", m.name), &u.text);
+                }
             }
         }
     }
@@ -491,9 +561,11 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::chores::Chores;
     use crate::engine::testing::{
-        GOOD, GOOD_BA, NAIVE, T, engine_changing_mode_on_proxy_off, idle, mihomo_pid, now_of,
-        proxy_on, sb_unstartable, serve, serve_hooked, t, t2, test_singbox,
+        GOOD, GOOD_BA, NAIVE, bare, engine_changing_mode_on_proxy_off, idle, mihomo_pid,
+        no_service, now_of, proxy_on, restarted, sb_unstartable, serve, serve_hooked, t, t2,
+        test_singbox, told,
     };
     use crate::kernel::kill9;
     use std::net::TcpListener;
@@ -542,6 +614,94 @@ mod tests {
         ] {
             assert_eq!(due(&sub, now), want, "{sub:?}");
         }
+    }
+
+    /// 节点链接（拉来的列表、直接粘贴的、本地文件里的）转成 Clash 配置存下，订阅类型不变
+    #[test]
+    fn link_lists_and_single_links() {
+        let Some(t) = t() else { return };
+        // 转出来的规则要读地理数据，缺了内核会联网去下
+        use crate::update::geo::testing::{files, install};
+        install(&t.store.mihomo_dir(), &files("a.example"));
+        let node = |name: &str| format!("trojan://SECRET@a.example:443#{name}");
+        let b64 = |s: String| crate::platform::windows::b64(s.as_bytes());
+        let meta = |id: &str| t.eng.find_sub(id).unwrap();
+        let group = |id: &str| {
+            let body = t.store.read_body(id).unwrap();
+            let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body).unwrap();
+            let names = v["proxy-groups"][0]["proxies"].as_sequence().unwrap();
+            assert_eq!(v["proxy-groups"][0]["name"], "PROXY");
+            names
+                .iter()
+                .map(|n| n.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let list = format!("{}\nmierus://u:p@a.example\n", node("a"));
+        let (url, body) = serve(&b64(list.clone()));
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let m = meta(&id);
+        assert_eq!((m.kind.as_str(), m.links), ("mihomo", Some(1)));
+        assert_eq!(group(&id), ["AUTO", "a"]);
+        assert!(t.eng.status().running, "{:?}", t.eng.status().error);
+        *body.lock().unwrap() = b64(format!("{list}{}\n", node("b")));
+        t.eng.update_sub(&id).unwrap();
+        assert_eq!(group(&id), ["AUTO", "a", "b"]);
+        // 同一个地址后来改回给 Clash 配置：原样存
+        *body.lock().unwrap() = GOOD.into();
+        t.eng.update_sub(&id).unwrap();
+        assert_eq!(meta(&id).links, None);
+        assert_eq!(t.store.read_body(&id).unwrap(), GOOD);
+
+        // 直接粘贴一条
+        let link = node("%E9%A6%99%E6%B8%AF");
+        let pasted = t.eng.add_sub("", &link, "mihomo", None).unwrap().id();
+        let m = meta(&pasted);
+        assert_eq!(
+            (m.name.as_str(), m.interval_h, m.links),
+            ("香港", 0, Some(0))
+        );
+        assert_eq!(crate::subscription::host_of(&m.url), "粘贴的链接");
+        assert_eq!(group(&pasted), ["AUTO", "香港"]);
+        let again = t.eng.add_sub("", &format!(" {link}\n"), "mihomo", None);
+        assert_eq!(
+            again.unwrap(),
+            Added::Exists {
+                id: pasted.clone(),
+                name: "香港".into()
+            }
+        );
+        // 编辑时换成另一条
+        let edit = SubEdit {
+            name: "y".into(),
+            url: Some(node("c")),
+            kind: "mihomo".into(),
+            ua: None,
+            interval: None,
+        };
+        t.eng.edit_sub(&pasted, edit).unwrap();
+        assert_eq!(group(&pasted), ["AUTO", "c"]);
+
+        // 本地文件里的链接列表
+        let file = t.store.dir().join("links.txt");
+        std::fs::write(&file, &list).unwrap();
+        let path = file.to_str().unwrap();
+        let local = t.eng.add_sub("", path, "cantabox", None).unwrap().id();
+        assert_eq!(meta(&local).links, Some(1));
+        assert_eq!(group(&local), ["AUTO", "a"]);
+
+        // sing-box 订阅读不了链接，要说换成什么；一条能用的都没有的不存
+        let saved = t.eng.subs().len();
+        let (url, _) = serve(&b64(list));
+        for (address, kind, want) in [
+            (url.as_str(), "singbox", "mihomo"),
+            (link.as_str(), "singbox", "mihomo"),
+            ("trojan://SECRET", "mihomo", "没有认得的节点链接"),
+        ] {
+            let e = t.eng.add_sub("", address, kind, None).unwrap_err();
+            assert!(e.contains(want) && !e.contains("SECRET"), "{kind}: {e}");
+        }
+        assert_eq!(t.eng.subs().len(), saved);
     }
 
     #[test]
@@ -729,10 +889,10 @@ mod tests {
     }
 
     /// 改成早就过期，下次检查时该更新
-    fn expire(t: &T, id: &str) {
-        let mut m = t.eng.find_sub(id).unwrap();
+    fn expire(e: &Engine, id: &str) {
+        let mut m = e.find_sub(id).unwrap();
         m.updated_at = 1;
-        t.store.save_sub(&m, None).unwrap();
+        e.store.save_sub(&m, None).unwrap();
     }
 
     /// 不只当前订阅：到期的都更新。一个失败不影响别的，也只有它自己等十分钟（7a 设计 §1.4）
@@ -755,7 +915,7 @@ mod tests {
         assert!((0..3).all(|i| saved(i) == GOOD));
 
         serve_now(1, r#"{"outbounds":[]}"#);
-        ids.iter().for_each(|id| expire(&t, id));
+        ids.iter().for_each(|id| expire(&t.eng, id));
         t.eng.update_due();
         assert_eq!((saved(0), saved(2)), (GOOD_BA.into(), GOOD_BA.into()));
         assert_eq!((error(0), error(2)), (None, None));
@@ -768,11 +928,168 @@ mod tests {
         let bad = "proxies: []\nproxy-groups:\n  - {name: G, type: select, proxies: [没有]}\n";
         serve_now(1, GOOD_BA);
         serve_now(2, bad);
-        expire(&t, &ids[2]);
+        expire(&t.eng, &ids[2]);
         t.eng.update_due();
         assert_eq!(saved(2), bad);
         assert_eq!(good(), before);
         assert_eq!(saved(1), GOOD, "刚失败过，十分钟内不再拉");
+    }
+
+    /// 自动更新没成的说一次，一直没成不再说，托盘重启过也一样；更新成过（手动的也算）再坏又要说。
+    /// 用户自己点的更新，结果当场就看到了
+    #[test]
+    fn background_failures_are_told_once() {
+        let (_d, _store, eng) = idle();
+        let (url, body) = serve(GOOD);
+        let id = eng.add_sub("机场", &url, "mihomo", None).unwrap().id();
+        let serve_now = |s: &str| *body.lock().unwrap() = s.into();
+        // 又到期了，也过了重试的十分钟
+        let update = |e: &Engine| {
+            expire(e, &id);
+            e.g().retry_update_at.clear();
+            e.update_due();
+            told(e)
+        };
+        assert_eq!(update(&eng), [""; 0]);
+        serve_now("<html>");
+        eng.update_sub(&id).unwrap_err();
+        assert_eq!(told(&eng), [""; 0], "手动更新");
+        let got = update(&eng);
+        assert!(got.len() == 1 && got[0].contains("机场"), "{got:?}");
+        assert!(got[0].contains("网页"), "要说原因：{got:?}");
+        assert_eq!(update(&eng), [""; 0]);
+        assert_eq!(update(&restarted(&eng)), [""; 0]);
+        serve_now(GOOD);
+        eng.update_sub(&id).unwrap();
+        serve_now("<html>");
+        assert_eq!(update(&eng).len(), 1);
+    }
+
+    /// 地址等同密码，锁屏上也看得到通知：名称、原因里带着网址的都只留域名
+    #[test]
+    fn alerts_never_carry_an_address() {
+        let (_d, store, eng) = idle();
+        let (url, _) = serve(GOOD);
+        let id = eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let mut m = eng.find_sub(&id).unwrap();
+        m.name = "https://a.example/SECRET?token=SECRET".into();
+        m.url = "http://127.0.0.1:1/SECRET?token=SECRET".into();
+        store.save_sub(&m, None).unwrap();
+        expire(&eng, &id);
+        eng.update_due();
+        let got = told(&eng);
+        assert!(got.len() == 1 && got[0].contains("a.example"), "{got:?}");
+        assert!(!got[0].contains("SECRET"), "{got:?}");
+    }
+
+    /// 正拉着的时候用户把它删了：没更新成是因为这个，不是后台出了事
+    #[test]
+    fn a_sub_deleted_while_updating_is_not_told() {
+        let (_d, _store, eng) = idle();
+        let doomed: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+        let (e, d) = (eng.clone(), doomed.clone());
+        let (url, _) = serve_hooked(GOOD, move || {
+            if let Some(id) = d.lock().unwrap().take() {
+                e.remove_sub(&id).unwrap();
+            }
+        });
+        let id = eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        expire(&eng, &id);
+        *doomed.lock().unwrap() = Some(id.clone());
+        eng.update_due();
+        assert!(eng.find_sub(&id).is_none());
+        assert_eq!(told(&eng), [""; 0]);
+    }
+
+    /// 流量、到期每变重一级说一次，标准和订阅页的一样。记在盘上：天天开机的人不能天天被提醒
+    #[test]
+    fn usage_is_told_when_it_gets_worse() {
+        let (_d, store, eng) = idle();
+        let sub = r#"{"id":"a","name":"机场","url":"u"}"#;
+        let mut m: SubMeta = serde_json::from_str(sub).unwrap();
+        let mut check = |used: Option<u64>, days: Option<i64>, want: &[&str]| {
+            // 多给一分钟，免得测试跑着跑着少一天
+            let at = |d: i64| (now() as i64 + d * 86400 + 60) as u64;
+            (m.used, m.total, m.expire) = (used, used.map(|_| 100), days.map(at));
+            store.save_sub(&m, None).unwrap();
+            eng.usage_due();
+            let got = told(&eng);
+            assert_eq!(got.len(), want.len(), "{used:?} {days:?} {got:?}");
+            for (got, want) in got.iter().zip(want) {
+                assert!(got.contains("机场") && got.contains(want), "{got}");
+            }
+            eng.usage_due();
+            assert_eq!(told(&eng), [""; 0], "说过了");
+        };
+        check(None, None, &[]);
+        check(Some(89), None, &[]);
+        check(Some(90), None, &["只剩"]);
+        check(Some(95), None, &[]);
+        check(Some(100), None, &["已用完"]);
+        check(Some(1), None, &[]); // 新的周期
+        check(Some(90), Some(8), &["只剩"]);
+        check(Some(90), Some(6), &["6 天后到期"]);
+        check(Some(90), Some(-1), &["已过期"]);
+
+        let again = restarted(&eng);
+        again.usage_due();
+        assert_eq!(told(&again), [""; 0], "重启后不再说一遍");
+        assert_eq!(again.chores().saved.told.len(), 2);
+        again.remove_sub("a").unwrap();
+        again.usage_due();
+        assert!(Chores::load(store.dir()).told.is_empty());
+    }
+
+    /// 存一份快用完的
+    fn nearly_used_up(eng: &Engine) {
+        let sub = r#"{"id":"a","name":"x","url":"u","used":90,"total":100}"#;
+        let sub = serde_json::from_str(sub).unwrap();
+        eng.store.save_sub(&sub, Some(GOOD)).unwrap();
+    }
+
+    /// 恢复备份时删掉的订阅不经过 `remove_sub`，它说过什么也要忘掉
+    #[test]
+    fn what_was_told_of_a_sub_gone_in_a_restore_is_forgotten() {
+        let (d, eng) = bare(no_service());
+        let backup = d.path().join("empty.json");
+        std::fs::write(&backup, crate::backup::export(&eng.store).unwrap()).unwrap();
+        nearly_used_up(&eng);
+        eng.usage_due();
+        assert_eq!(told(&eng).len(), 1);
+        eng.restore(&backup).unwrap();
+        assert!(eng.store.list_subs().is_empty());
+        eng.usage_due();
+        assert!(Chores::load(eng.store.dir()).told.is_empty());
+        assert_eq!(told(&eng), [""; 0]);
+    }
+
+    /// 订阅文件这一次读不出来（被杀毒软件占着之类）不等于删了：记录留着，不然下一轮全部重说
+    #[test]
+    fn a_sub_that_cannot_be_read_keeps_what_was_told() {
+        let (_d, eng) = bare(no_service());
+        nearly_used_up(&eng);
+        eng.usage_due();
+        assert_eq!(told(&eng).len(), 1);
+        std::fs::write(eng.store.dir().join("subs/a.json"), "{").unwrap();
+        eng.usage_due();
+        assert!(!Chores::load(eng.store.dir()).told.is_empty());
+    }
+
+    /// 正在删（删订阅、恢复备份都拿着引擎锁）的时候轮到看用量：不能给马上就没了的发通知
+    #[test]
+    fn a_sub_being_deleted_is_not_told() {
+        let (_d, eng) = bare(no_service());
+        nearly_used_up(&eng);
+        std::thread::scope(|s| {
+            let deleting = eng.g();
+            let due = s.spawn(|| eng.usage_due());
+            std::thread::sleep(Duration::from_millis(200));
+            eng.store.remove_sub("a");
+            drop(deleting);
+            due.join().unwrap();
+        });
+        assert_eq!(told(&eng), [""; 0]);
+        assert!(eng.chores().saved.told.is_empty());
     }
 
     /// 拉取可能要等几十秒：看护内核的线程不能被它占住
@@ -786,7 +1103,7 @@ mod tests {
         let mut m = t.eng.find_sub(&id).unwrap();
         m.url = format!("http://{}/", silent.local_addr().unwrap());
         t.store.save_sub(&m, None).unwrap();
-        expire(&t, &id);
+        expire(&t.eng, &id);
         let start = Instant::now();
         t.eng.tick();
         assert!(start.elapsed() < Duration::from_secs(5));

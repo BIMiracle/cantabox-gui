@@ -1,10 +1,14 @@
 //! 引擎各模块的单测共用的：假订阅服务、起真内核的引擎、读内核状态。
+#[cfg(unix)]
+use super::SideDirs;
 use super::{Added, Engine, ProxyCtl, ServiceCfg};
 use crate::kernel::{Flavor, free_port};
 #[cfg(unix)]
-use crate::service;
+use crate::service::{self, gateway};
 use crate::store::{PortKind, Settings, Store};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::net::Ipv4Addr;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -225,6 +229,12 @@ pub(super) fn rules_of(e: &Engine) -> Vec<String> {
     rules
 }
 
+/// 取走要发的通知，标题和正文拼成一句
+pub(super) fn told(e: &Engine) -> Vec<String> {
+    let alerts = e.take_alerts().into_iter();
+    alerts.map(|(t, b)| format!("{t}：{b}")).collect()
+}
+
 pub(super) fn mihomo_pid(e: &Engine) -> u32 {
     e.inner.lock().unwrap().kernel.as_ref().unwrap().pid()
 }
@@ -329,6 +339,144 @@ pub(super) fn t_svc() -> Option<TS> {
         socket: o.socket,
         _svc: svc,
     })
+}
+
+/// 引擎看到的局域网网卡和地址
+#[cfg(unix)]
+pub(super) type Lan = Arc<Mutex<Vec<(String, Ipv4Addr)>>>;
+
+/// 引擎和服务都能作为旁路由：服务用假的系统（`gateway::testing`），引擎读同一个临时目录里的网卡名和路由表。
+/// 网卡是 `eth0`（默认路由在它上面）和 `wlan0`
+#[cfg(unix)]
+pub(super) struct Gw {
+    ts: TS,
+    pub(super) fake: Arc<gateway::testing::Fake>,
+    pub(super) lan: Lan,
+}
+#[cfg(unix)]
+impl std::ops::Deref for Gw {
+    type Target = TS;
+    fn deref(&self) -> &TS {
+        &self.ts
+    }
+}
+
+/// `/proc/net/route`：默认路由在 `dev` 上
+#[cfg(unix)]
+pub(super) fn routes(dev: &str) -> String {
+    format!(
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+         {dev}\t00000000\t010200C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+    )
+}
+
+#[cfg(unix)]
+impl Gw {
+    /// 服务的目录，里面是假的 `/proc/sys`（`sys`）、引擎读的 `/proc/net`（`procnet`）
+    pub(super) fn dir(&self) -> &Path {
+        self.ts._svc.path()
+    }
+
+    /// 同一份数据上能作为旁路由的引擎（换掉原来的 sing-box、模拟托盘重启）
+    pub(super) fn engine(&self, sb: Result<PathBuf, String>) -> Arc<Engine> {
+        let e = engine_at(
+            &self.store,
+            &self.bin,
+            sb,
+            &self.calls,
+            ServiceCfg::noop(self.socket.clone()),
+        );
+        let lan = self.lan.clone();
+        let read = move || lan.lock().unwrap().clone();
+        assert!(e.lan.set(Box::new(read)).is_ok());
+        let dirs = SideDirs {
+            proc_net: self.dir().join("procnet"),
+            nics: gateway::testing::nics_dir(&self.dir().join("sys")),
+        };
+        assert!(e.side.set(dirs).is_ok());
+        e
+    }
+
+    pub(super) fn set_engine(&mut self, sb: Result<PathBuf, String>) {
+        self.ts.t.eng = self.engine(sb);
+    }
+
+    /// 服务记着正挡着哪块网卡；None = 没开旁路由
+    pub(super) fn blocking(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.dir().join("gateway.json")).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        Some(v["dev"].as_str().unwrap().to_string())
+    }
+
+    /// 假的 `/proc/sys`
+    pub(super) fn sys(&self) -> std::collections::BTreeMap<String, String> {
+        gateway::testing::tree(&self.dir().join("sys"))
+    }
+
+    /// 本来就开着转发的机器（装了 Docker 的主机）：这时撤掉阻断规则，设备就直连出去了
+    pub(super) fn already_forwarding(&self) {
+        gateway::testing::put(&self.dir().join("sys"), "net/ipv4/ip_forward", "1");
+    }
+
+    /// 从现在起服务撤过阻断规则没有
+    pub(super) fn unblocked_since(&self, mark: usize) -> bool {
+        self.fake.log()[mark..]
+            .iter()
+            .any(|l| l.contains(" rule del "))
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn t_gw() -> Option<Gw> {
+    t_gw_with(None)
+}
+
+/// `fail_if`：服务里的 mihomo 在这个 shell 条件成立时起不来（自检照过）。`$2` 是内核目录
+#[cfg(unix)]
+pub(super) fn t_gw_with(fail_if: Option<&str>) -> Option<Gw> {
+    let mut t = t()?;
+    let mut fake = None;
+    let (svc, o) = service::testing::start_with(|o| {
+        let root = o.dir.join("sys");
+        gateway::testing::lab(&root, &["eth0", "wlan0"], true);
+        let f = gateway::testing::Fake::new(&root);
+        o.gateway = Some(f.sys());
+        fake = Some(f);
+        if let Some(fail_if) = fail_if {
+            let bin = o.dir.join("bin");
+            let real = crate::platform::sh_quote(&t.bin.to_string_lossy());
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" = -d ] && {fail_if}; then exit 1; fi\nexec {real} \"$@\"\n"
+            );
+            executable(&bin.join("mihomo"), &script);
+            o.bin_dir = bin;
+        }
+    })?;
+    std::fs::create_dir_all(o.dir.join("procnet")).unwrap();
+    std::fs::write(o.dir.join("procnet/route"), routes("eth0")).unwrap();
+    let lan = [("eth0", [192, 0, 2, 5]), ("wlan0", [192, 0, 2, 69])];
+    let lan = lan.map(|(n, a)| (n.to_string(), Ipv4Addr::from(a)));
+    t.eng = svc_engine(&t, &o.socket);
+    let mut g = Gw {
+        ts: TS {
+            t,
+            _stop: StopSvc(o.socket.clone()),
+            socket: o.socket,
+            _svc: svc,
+        },
+        fake: fake?,
+        lan: Arc::new(Mutex::new(lan.into())),
+    };
+    g.set_engine(test_singbox().ok_or_else(|| "测试里没有 sing-box".to_string()));
+    Some(g)
+}
+
+#[cfg(unix)]
+pub(super) fn executable(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 pub(super) fn tun_setting(t: &T, on: bool) {

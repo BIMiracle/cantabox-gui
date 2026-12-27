@@ -78,8 +78,9 @@ impl Engine {
             }
             Err(e) => {
                 g.error = Some(e.clone());
-                if !Self::running(g) {
-                    // 内核没在跑：先换回上一份能用的那一对（设计 §4），成功了系统代理就不用关
+                if !Self::running(g) || g.restart {
+                    // 内核没在跑，或者留着只等换掉（见 `make_way`）：先换回上一份能用的那一对（设计 §4），
+                    // 成功了系统代理就不用关
                     self.restore_good(g);
                 }
                 if !Self::running(g) {
@@ -115,7 +116,7 @@ impl Engine {
     }
 
     fn try_apply(&self, g: &mut Inner) -> Result<(), Fault> {
-        let s = self.store.load_settings();
+        let mut s = self.store.load_settings();
         (g.script_error, g.override_error, g.sub_override_error) = (None, None, None);
         let id = s
             .active
@@ -128,6 +129,7 @@ impl Engine {
             .store
             .read_body(&id)
             .map_err(|e| trf!("读取订阅失败：{e}", "Cannot read the subscription: {e}"))?;
+        self.pin_dev(&mut s, g.side.as_ref())?;
         if sub.kind == "singbox" {
             return self.apply_singbox(g, &s, &id, &body);
         }
@@ -137,7 +139,8 @@ impl Engine {
         let home = self.store.mihomo_dir();
         let sdir = self.store.singbox_dir();
         let alive = Self::running(g) && Self::main_is(g, Flavor::Mihomo);
-        let running = alive && Self::placed(g, &s) && self.same_entries(&s);
+        let side = self.side_want(g.side.as_ref(), &s)?;
+        let running = alive && self.placed(g, &s) && self.same_entries(&s);
         if !alive && let Some(mut r) = g.relay.take() {
             // mihomo 没在跑，旧中转没有用处；留着会在新配置起不来时成为孤儿（run.json 只记一个）。
             // 只是位置或端口不对时旧 mihomo 还活着：中转先留着，新配置在动手之前就失败的话
@@ -154,9 +157,15 @@ impl Engine {
                 ..Default::default()
             },
         };
+        // 旁路由时局域网入口只开在选定的网卡上。沿用的参数这几项每次都要重新赋值
         if s.allow_lan {
-            params.lan = self.lan_addrs();
+            params.lan = match &side {
+                Some(side) => side.addrs.clone(),
+                None => self.lan_addrs(),
+            };
         }
+        params.gateway = side.is_some();
+        params.other_nics = side.map(|x| x.others).unwrap_or_default();
         let (cand, good, log) = (
             home.join("candidate.yaml"),
             home.join("good.yaml"),
@@ -165,8 +174,8 @@ impl Engine {
         let (scand, sgood) = (sdir.join("candidate.json"), sdir.join("good.json"));
         let build = |rp: &RelayParams| -> Result<(String, Option<config::relay::Relay>), String> {
             match sub.kind.as_str() {
-                "mihomo" => Ok((config::build(&body, &s, &params)?, None)),
-                "cantabox" => {
+                "mihomo" if !sub.superset() => Ok((config::build(&body, &s, &params)?, None)),
+                _ if sub.superset() => {
                     let b = config::build_cantabox(&body, &s, &params, rp)?;
                     Ok((b.mihomo, b.relay))
                 }
@@ -245,11 +254,9 @@ impl Engine {
             }
         } else {
             // 主内核还是 sing-box（刚切换订阅类型）、位置不对（刚开关 TUN）或端口变了：先停旧再起新，腾出端口；
-            // 服务一次只管一个内核，旧的服务句柄必须在新的起来之前停掉（之后再停会停掉新的）。
-            // 旧中转（位置不对时还活着）在下面换上新中转后停；起不来则由 restore_good 停
-            if let Some(mut k) = g.kernel.take() {
-                k.stop();
-            }
+            // 服务一次只管一个内核，旧的服务句柄必须在新的起来之前停掉（之后再停会停掉新的）；旁路由的交给
+            // 服务换（见 `make_way`）。旧中转（位置不对时还活着）在下面换上新中转后停；起不来则由 restore_good 停
+            self.make_way(g, &s);
             let _ = std::fs::write(&log, ""); // ponytail: 日志每次启动截断，只留这一次的；日志页直接读内核接口、不读这个文件。要查历史时再做轮转
             match self.start_kernel(g, Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
                 Ok(k) => {
@@ -304,7 +311,8 @@ impl Engine {
             )
         })?;
         let dir = self.store.singbox_dir();
-        let running = Self::running(g) && Self::main_is(g, Flavor::SingBox) && Self::placed(g, s);
+        let side = self.side_want(g.side.as_ref(), s)?;
+        let running = Self::running(g) && Self::main_is(g, Flavor::SingBox) && self.placed(g, s);
         let mut params = match (&g.params, running) {
             (Some(p), true) => p.clone(),
             _ => RunParams {
@@ -314,6 +322,8 @@ impl Engine {
             },
         };
         params.no_ipv6 = crate::platform::no_ipv6();
+        params.gateway = side.is_some();
+        params.other_nics = side.map(|x| x.others).unwrap_or_default();
         let json = config::build_singbox(body, s, &params, id)?;
         let (cand, good, log) = (
             dir.join("main-candidate.json"),
@@ -333,12 +343,17 @@ impl Engine {
             )
         })?;
         kernel::check(Flavor::SingBox, &bin, &dir, &cand)?;
-        // ponytail: 从这里到新的起来之前 TUN 不在，流量直接连出去（上面 mihomo 停旧起新时也是）。没有断网保护是取舍，
-        // 设置页和 README 里写明了；要根治得由服务在切换期间加阻断路由
-        Self::stop_kernels(g);
+        // ponytail: 从这里到新的起来之前 TUN 不在，本机流量直接连出去（上面 mihomo 停旧起新时也是）。没有断网保护是
+        // 取舍，设置页和 README 里写明了；要根治得由服务在切换期间加阻断路由。旁路由的设备流量一直挡着
+        self.make_way(g, s);
         let _ = std::fs::write(&log, "");
-        g.kernel = Some(self.start_kernel(g, Flavor::SingBox, &bin, &dir, &cand, &params, &log)?);
+        let k = self.start_kernel(g, Flavor::SingBox, &bin, &dir, &cand, &params, &log)?;
+        g.kernel = Some(k);
         g.params = Some(params);
+        if let Some(mut r) = g.relay.take() {
+            r.stop();
+        }
+        g.compat = None;
         keep_good(&[(&cand, &good)]);
         let _ = std::fs::remove_file(self.store.mihomo_dir().join("good.yaml"));
         let _ = std::fs::remove_file(dir.join("good.json"));
@@ -355,13 +370,15 @@ impl Engine {
         let r = self.apply_locked(g);
         if r.is_err() {
             let s = self.revert_setting(revert);
-            if Self::running(g) {
+            if Self::running(g) && !self.side_moved(g, &s) {
                 // 在动手之前就失败，旧内核还在
                 self.after_start(g, &s);
             } else {
+                // 旁路由换到一半的（里面那次换回上一份用的还是新设置）也走这里：发 `Start`，`Reload` 换不了网卡
                 self.restore_good(g);
             }
         }
+        self.release_side(g);
         r
     }
 }
@@ -412,6 +429,22 @@ mod tests {
                 _ => assert_ne!(main_pid(&t.eng), before),
             }
         }
+    }
+
+    /// 节点链接转来的 naive、snell 由 sing-box 中转
+    #[test]
+    fn naive_and_snell_links_use_the_relay() {
+        let Some(t) = t2() else { return };
+        // 转出来的规则要读地理数据，缺了内核会联网去下
+        use crate::update::geo::testing::{files, install};
+        install(&t.store.mihomo_dir(), &files("a.example"));
+        // 类型是 mihomo 也一样拆：链接订阅按超集格式处理
+        let links = "naive+https://u:p@127.0.0.1:1#n\nsnell://0123456789abcdef@127.0.0.1:1#s";
+        let (url, _) = serve(links);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let st = t.eng.status();
+        assert!(st.running, "{:?}", st.error);
+        assert_eq!(st.compat.as_deref(), Some("naive ×1、snell ×1"));
     }
 
     #[test]

@@ -262,6 +262,13 @@ fn show_speed(t: &crate::TrayApp, speed: Option<(u64, u64)>) {
     }
 }
 
+/// 后台出的事发系统通知。哪个线程来取都行，取走就没了
+fn tell(e: &Engine) {
+    for (title, body) in e.take_alerts() {
+        crate::platform::notify(&title, &body);
+    }
+}
+
 /// 在后台线程里取状态，再回到 UI 线程刷新菜单。菜单回调在 UI 线程，不能阻塞。
 fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
     let (e, w) = (engine.clone(), tray.clone());
@@ -435,6 +442,9 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             // 走到这里就算新版起来了。内核没起来不算：多半是订阅的事，换回旧版也一样
             if upgraded.upgraded {
                 std::thread::spawn(move || crate::update::upgrade::settle(&data));
+                // 授权框可能一直开着，别耽误下面看护内核、也别拖住收尾进程
+                let e2 = e.clone();
+                std::thread::spawn(move || e2.after_upgrade());
             }
             // 要联网、可能很久的事单独一个线程，别耽误下面看护内核
             let e2 = e.clone();
@@ -443,6 +453,8 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
                     std::thread::sleep(std::time::Duration::from_secs(10));
                     e2.auto_test();
                     e2.update_due();
+                    e2.usage_due();
+                    tell(&e2);
                 }
             });
             // 杂事也单独一个：传备份、查更新等网络时，不耽误订阅更新
@@ -466,6 +478,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             });
             loop {
                 refresh(&e, &w);
+                tell(&e); // 刚才启动、看护时出的事
                 for _ in 0..5 {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                     if e.poll_custom() {

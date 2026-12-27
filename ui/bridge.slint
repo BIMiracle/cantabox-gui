@@ -19,6 +19,8 @@ export struct SubRow {
     error: string,
     /// 正在更新
     busy: bool,
+    /// 节点链接订阅里认不出、跳过了几条
+    skipped: int,
     /// 编辑页用：User-Agent、用户填的更新间隔（空 = 跟随）、订阅下发的间隔
     ua: string,
     interval: string,
@@ -339,10 +341,11 @@ export global Bridge {
     /// 给一条连接加规则的表单。`rule-conn` 是哪条连接，关了之后那一行拿回焦点再清
     in property <bool> rule-open;
     in-out property <string> rule-conn;
-    /// 能匹配的域名和 IP，空 = 不能按它写
+    /// 能匹配的域名、IP、程序名，空 = 不能按它写
     in property <string> rule-domain;
     in property <string> rule-ip;
-    /// 0 仅此域名、1 域名及子域名、2 目标 IP
+    in property <string> rule-process;
+    /// 0 仅此域名、1 域名及子域名、2 目标 IP、3 此程序
     in-out property <int> rule-kind;
     in property <[string]> rule-targets;
     in-out property <string> rule-target;
@@ -525,6 +528,22 @@ export global Bridge {
     in property <string> lan-address;
     in property <string> lan-copy;
     callback set-allow-lan(bool);
+    /// 旁路由卡片，只有 Linux 显示（`router`）。`gateway-address` 说别的设备该填什么，开关关着是空；
+    /// `gateway-copy` 同 `lan-copy`；`gateway-note` 是红字的提醒（防火墙、IPv6、系统开关没还原成）
+    in property <bool> router;
+    in property <bool> gateway;
+    /// 正在应用：可能要装服务，一定要重启内核
+    in property <bool> gateway-busy;
+    in property <string> gateway-address;
+    in property <string> gateway-copy;
+    in property <string> gateway-note;
+    /// 可选的局域网网卡，多于一块才显示；`gateway-nic` 是选着的那块，打开旁路由时带上它。`gateway-applied-nic`
+    /// 是存着的那块：开着旁路由时两者不同才能点“应用”
+    in property <[string]> gateway-nics;
+    in-out property <string> gateway-nic;
+    in property <string> gateway-applied-nic;
+    callback set-gateway(bool);
+    callback apply-gateway-nic();
     /// 系统代理：防篡改、绕过名单、被改掉又设不回去的原因
     in-out property <bool> proxy-guard;
     in property <string> proxy-bypass;
@@ -557,6 +576,8 @@ export global Bridge {
     callback clear-hotkey(string);
     /// 覆写。空 = 全局那份，否则是订阅的 id
     callback edit-override(string);
+    /// 订阅自己的脚本，参数是订阅的 id
+    callback edit-sub-script(string);
     in property <string> override-error;
     /// 设置页上一种链接一行
     in property <[LinkRow]> links;

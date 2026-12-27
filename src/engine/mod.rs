@@ -5,6 +5,7 @@ mod apply;
 mod backups;
 mod chores;
 mod custom;
+mod gateway;
 mod host;
 mod net;
 mod nodes;
@@ -22,15 +23,18 @@ use crate::config::RunParams;
 use crate::i18n::localize;
 use crate::kernel::{self, Fault, Flavor, Kernel};
 use crate::platform::sysproxy;
-use crate::store::{Settings, Store, SubMeta};
+use crate::store::{Settings, SideRun, Store, SubMeta};
+use crate::subscription::hide_urls;
 use crate::update::{Watch, upgrade};
 use chores::Chores;
 use custom::Custom;
+use gateway::SideDirs;
+pub use gateway::default_lan_nic;
 use host::host;
 use rules::Undo;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subs::ImportSlot;
@@ -70,6 +74,14 @@ struct Inner {
     /// 上次应用时读到的覆写和脚本；`poll_custom` 发现不一样才重新应用
     custom_seen: Custom,
     params: Option<RunParams>,
+    /// 主内核是作为旁路由起的
+    side: Option<SideRun>,
+    /// 在跑的主内核要停旧起新（看护判定它不健康、又不能先停掉它，见 `Engine::make_way`）
+    restart: bool,
+    /// 内核自己退出了，看护还没管过。谁先发现的不一定：画菜单、窗口取状态都会看
+    crashed: bool,
+    /// 刚说过内核意外退出，到这时候之前再退出、又起回来的不说
+    quit_quiet_until: Option<Instant>,
     error: Option<Fault>,
     /// `start` 跑过了。没跑过时 run.json 还是上次的，没人看过
     started: bool,
@@ -106,12 +118,14 @@ struct ChoreState {
 /// 定时杂事没做成，隔多久再试
 const CHORE_RETRY: Duration = Duration::from_secs(600);
 
-type LanAddrs = Box<dyn Fn() -> Vec<std::net::Ipv4Addr> + Send + Sync>;
+type LanDevs = Box<dyn Fn() -> Vec<(String, std::net::Ipv4Addr)> + Send + Sync>;
 
 pub struct Engine {
     releases: OnceLock<Releases>,
-    /// 本机现在的局域网地址。没设就是没有：测试漏了设，也不会真的对外监听
-    lan: OnceLock<LanAddrs>,
+    /// 本机现在的局域网网卡和地址。没设就是没有：测试漏了设，也不会真的对外监听
+    lan: OnceLock<LanDevs>,
+    /// 旁路由要读的目录。没设就是这个平台不能作为旁路由
+    side: OnceLock<SideDirs>,
     /// 应用是怎么装的，None = 不能自己升级。没设也是不能：测试漏了设，也不会真的去换
     kind: OnceLock<Option<upgrade::Kind>>,
     /// 测试里假的 WebDAV 在哪；正式代码只收 https，造不出明文的
@@ -134,12 +148,16 @@ pub struct Engine {
     /// 等用户确认的链接，只留最后一个。单独一把锁：UI 线程写它，不能去等引擎锁
     import: Mutex<ImportSlot>,
     chores: Mutex<ChoreState>,
+    /// 后台出的事（标题、正文），等托盘取走发通知。单独一把锁，拿着它时不拿别的：拿着引擎锁时也能放进来
+    alerts: Mutex<Vec<(String, String)>>,
     /// 我们把系统代理设到了哪个端口，None = 没设（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）。
     /// 关的时候要按它关：设置里的混合端口可能已经改了。单独一把锁，在引擎锁之后拿：
     /// 退出时不能等引擎锁（见 `shutdown`）。改系统代理、写 run.json 时一直拿着，两边才不会错开
     sysproxy_port: Mutex<Option<u16>>,
     /// 正在退出：代理已经关了，手上的活做完也不能再打开
     quitting: AtomicBool,
+    /// 新版已经换上、交给收尾进程了：这次退出是为了升级。下载着的时候退出不算
+    handed_over: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -157,7 +175,10 @@ impl Engine {
         let dev = crate::platform::dev_instance();
         let (proxy, svc) = host(&store, dev, ProxyCtl::system(&store));
         let e = Self::with(store, bin, singbox, proxy, svc);
-        let _ = e.lan.set(Box::new(crate::platform::lan_addrs));
+        let _ = e.lan.set(Box::new(crate::platform::lan_devs));
+        if let Some((proc_net, nics)) = crate::platform::router_dirs() {
+            let _ = e.side.set(SideDirs { proc_net, nics });
+        }
         let _ = e.kind.set(upgrade::Kind::current());
         e
     }
@@ -182,6 +203,10 @@ impl Engine {
             sub_override_error: None,
             custom_seen: Custom::default(),
             params: None,
+            side: None,
+            restart: false,
+            crashed: false,
+            quit_quiet_until: None,
             error: None,
             started: false,
             watch: Default::default(),
@@ -201,6 +226,7 @@ impl Engine {
             releases: OnceLock::new(),
             kind: OnceLock::new(),
             lan: OnceLock::new(),
+            side: OnceLock::new(),
             #[cfg(test)]
             dav_base: OnceLock::new(),
             updating: Mutex::new(()),
@@ -214,8 +240,10 @@ impl Engine {
             hotkey_errors: Mutex::default(),
             import: Mutex::default(),
             chores: Mutex::new(chores),
+            alerts: Mutex::default(),
             sysproxy_port: Mutex::default(),
             quitting: AtomicBool::new(false),
+            handed_over: AtomicBool::new(false),
             inner: Mutex::new(inner),
         })
     }
@@ -262,6 +290,37 @@ impl Engine {
         }
     }
 
+    /// 只给后台自己发生的事用，用户点的操作各有各的结果。地址等同密码，锁屏上也看得到通知：网址只留域名
+    fn alert(&self, title: &str, body: &str) {
+        if self.quitting.load(Relaxed) {
+            return; // 正在退出，手上的活没做成是因为这个
+        }
+        let alert = (hide_urls(title), hide_urls(body));
+        self.alerts().push(alert);
+    }
+
+    pub fn take_alerts(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.alerts())
+    }
+
+    fn alerts(&self) -> MutexGuard<'_, Vec<(String, String)>> {
+        self.alerts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 记下这件事现在有多重，0 = 没事了。比说过的重才返回 true
+    fn got_worse(&self, key: String, level: i32) -> bool {
+        let mut c = self.chores();
+        let was = c.saved.told.get(&key).copied().unwrap_or(0);
+        if level != was {
+            match level {
+                0 => c.saved.told.remove(&key),
+                _ => c.saved.told.insert(key, level),
+            };
+            self.save_chores(&c);
+        }
+        level > was
+    }
+
     fn find_sub(&self, id: &str) -> Option<SubMeta> {
         self.store.list_subs().into_iter().find(|m| m.id == id)
     }
@@ -272,6 +331,7 @@ impl Engine {
             && let Some(mut k) = g.kernel.take()
         {
             k.stop();
+            g.crashed = true; // 我们停的都先从 `g.kernel` 里拿走，走不到这里
         }
         g.kernel.is_some()
     }

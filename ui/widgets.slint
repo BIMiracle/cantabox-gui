@@ -317,7 +317,10 @@ export component Select inherits Rectangle {
     height: 32px;
     forward-focus: box;
     HorizontalLayout {
-        box := ComboBox { min-width: 40px; accessible-label: root.label; }
+        box := ComboBox {
+            min-width: 40px;
+            accessible-label: root.label;
+        }
     }
     Edge { }
 }

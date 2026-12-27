@@ -86,6 +86,14 @@ impl Line {
     }
 }
 
+/// 打开 `route.find_process` 之后 sing-box 给每条连接记的那一行（1.14.11）：是我们要它查的，不是用户要看的
+const PROCESS_LOOKUP: [&str; 4] = [
+    "found process path: ",
+    "failed to search process: ",
+    "found user: ",
+    "found user id: ",
+];
+
 #[derive(Default)]
 pub struct Book {
     /// 早的在前
@@ -96,6 +104,9 @@ pub struct Book {
 impl Book {
     /// 脱敏和截断在进缓冲时做，之后显示和复制拿到的都是处理过的
     pub fn push(&mut self, time: String, level: u8, source: &'static str, text: &str) {
+        if PROCESS_LOOKUP.iter().any(|p| text.contains(p)) {
+            return;
+        }
         let mut text = redact(text);
         if text.len() > MAX_BYTES {
             let mut end = MAX_BYTES;
@@ -232,6 +243,34 @@ mod tests {
         assert!(b.lines.is_empty());
         // 清空不退序号，暂停时算“新增”要靠它
         assert_eq!(b.seq(), KEEP as u64 + 5);
+    }
+
+    /// 打开查程序之后 sing-box 每条连接多一行，日志页不收。序号也不占，暂停时的“新增”不能算上它
+    #[test]
+    fn process_lookup_lines_are_left_out() {
+        let b = book(&[
+            (
+                INFO,
+                "",
+                "router: found process path: /usr/bin/curl, user: me",
+            ),
+            (
+                INFO,
+                "",
+                "router: failed to search process: process not found",
+            ),
+            // 读不到路径时只记用户
+            (INFO, "", "router: found user: me"),
+            (INFO, "", "router: found user id: 501"),
+            // mihomo 的不受影响
+            (
+                DEBUG,
+                "mihomo",
+                "[Process] find process error for a.example",
+            ),
+        ]);
+        let kept: Vec<_> = b.lines.iter().map(|l| l.source).collect();
+        assert_eq!((kept, b.seq()), (vec!["mihomo"], 1));
     }
 
     #[test]

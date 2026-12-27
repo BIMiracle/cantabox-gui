@@ -27,20 +27,21 @@ pub fn cantabox_ua() -> String {
     format!("cantabox-gui/{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// 用户填的订阅地址：窗口点“添加”时当场查，引擎再查一遍
+/// 用户填的订阅地址、节点链接或本地文件：窗口点“添加”时当场查，引擎再查一遍。
+/// 网页发来的导入链接不走这里放行节点链接：`deeplink` 只认 http(s)
 pub fn check_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
         return Err(tr!(
-            "填订阅地址，或选一个本地文件",
-            "Enter a subscription address or choose a local file"
+            "填订阅地址、节点链接，或选一个本地文件",
+            "Enter a subscription address or node link, or choose a local file"
         )
         .into());
     }
-    if !is_local(url) && host(url).is_none() {
+    if !is_local(url) && host(url).is_none() && crate::links::text(url).is_none() {
         return Err(tr!(
-            "地址要以 http:// 或 https:// 开头，或是本地文件的完整路径",
-            "The address must start with http:// or https://, or be the full path of a local file"
+            "地址要以 http:// 或 https:// 开头，或是节点链接、本地文件的完整路径",
+            "The address must start with http:// or https://, or be a node link or the full path of a local file"
         )
         .into());
     }
@@ -78,6 +79,10 @@ fn host(url: &str) -> Option<String> {
 }
 
 pub fn host_of(url: &str) -> String {
+    // 节点链接整条就是口令，一个字都不显示
+    if crate::links::text(url).is_some() {
+        return tr!("粘贴的链接", "Pasted link").into();
+    }
     if is_local(url) {
         return tr!("本地文件", "Local file").into();
     }
@@ -97,17 +102,28 @@ pub fn clean(name: &str, max: usize) -> String {
     clean.trim_end().into()
 }
 
-/// 一段话里的网址都只留域名：路径和参数里可能就是令牌。
-/// 网址到空白、引号、中文标点为止；前面有引号的只认后一个引号。分不清哪里完的，宁可少显示
+/// 一段话里的网址都只留域名：路径和参数里可能就是令牌。节点链接整条换掉。
+/// 网址到空白、引号、中文标点为止，节点链接的口令里可能有标点，只到空白、引号；
+/// 前面有引号的只认后一个引号。分不清哪里完的，宁可少显示
 pub fn hide_urls(text: &str) -> String {
     let (mut out, mut rest) = (String::new(), text);
     while let Some(at) = rest.find("://") {
-        let scheme = |s: &&str| {
+        // 节点链接按紧挨着的整个协议名认：只比结尾的话 `wss` 会当成 `ss`，`naive+https` 会当成网址
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '+';
+        let word = &rest[rest[..at].trim_end_matches(word).len()..at];
+        let link = crate::links::SCHEMES
+            .iter()
+            .any(|s| word.eq_ignore_ascii_case(s));
+        let web = |s: &&str| {
             let start = at.checked_sub(s.len());
             let found = start.and_then(|start| rest.get(start..at));
             found.is_some_and(|found| found.eq_ignore_ascii_case(s))
         };
-        let Some(scheme) = ["https", "http"].into_iter().find(scheme) else {
+        let scheme = match link {
+            true => Some(word),
+            false => ["https", "http"].into_iter().find(web),
+        };
+        let Some(scheme) = scheme else {
             let (skipped, after) = rest.split_at(at + "://".len());
             out += skipped;
             rest = after;
@@ -116,15 +132,17 @@ pub fn hide_urls(text: &str) -> String {
         let (before, url) = rest.split_at(at - scheme.len());
         let quoted = before.ends_with('"');
         let ends = |c: char| {
-            let mark = c.is_whitespace() || "<>`“”‘’「」，。；：、（）《》".contains(c);
+            let mark = c.is_whitespace() || !link && "<>`“”‘’「」，。；：、（）《》".contains(c);
             c == '"' || !quoted && mark
         };
         let url = &url[..url.find(ends).unwrap_or(url.len())];
         // 紧跟在后面的标点不是网址的；mihomo 日志里的引号前面还有个反斜杠
         let url = url.trim_end_matches([':', ',', '.', ';', ')', '!', '?', '\'', '\\', '！', '？']);
         out += before;
-        if after_scheme(url) == Some("") {
+        if url.len() == scheme.len() + "://".len() {
             out += url; // 光是一个 `http://`，说的是地址该怎么写
+        } else if link {
+            out += "…";
         } else {
             out += &host_of(url);
         }
@@ -200,6 +218,18 @@ pub(crate) fn get_retry_unless(
 
 /// 先直连，失败再经本地代理端口重试。
 pub fn fetch(url: &str, ua: &str, proxy_port: Option<u16>) -> Result<Fetched, String> {
+    // 节点链接本身就是内容：不联网，也没什么可自动更新的
+    if let Some(body) = crate::links::text(url) {
+        let only = crate::links::convert(&body).ok().and_then(|c| c.only);
+        return Ok(Fetched {
+            body,
+            title: only,
+            interval_h: Some(0),
+            used: None,
+            total: None,
+            expire: None,
+        });
+    }
     if is_local(url) {
         // 报错只带文件名：路径里可能有用户名，与订阅地址一样不外泄（§8）
         let name = std::path::Path::new(url)
@@ -271,7 +301,7 @@ pub fn parse_userinfo(h: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
     (used, get("total"), get("expire"))
 }
 
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
     for c in s.trim_end_matches('=').bytes() {
         let v = match c {
@@ -363,6 +393,13 @@ pub fn check_clash(body: &str) -> Result<(), String> {
 /// sing-box 类型：内容必须是带 `outbounds` 的 JSON 对象。
 pub fn check_singbox(body: &str) -> Result<(), String> {
     let t = body.trim();
+    if crate::links::text(t).is_some() {
+        return Err(tr!(
+            "这是节点链接（或链接列表），请改用 mihomo 或 CantaBox 类型",
+            "These are node links; use the mihomo or CantaBox type"
+        )
+        .into());
+    }
     if !t.starts_with('{') {
         return Err(match check_common(t) {
             Ok(_) => tr!(
@@ -429,7 +466,7 @@ fn has_naive(v: &serde_yaml_ng::Value) -> bool {
         })
 }
 
-// ponytail: 只判断“像不像链接列表”，不解码使用
+/// base64 里带网址样子的东西。认得的节点链接在这之前就转走了（`links::text`），走到这里的是别的协议
 fn is_link_list(t: &str) -> bool {
     let compact: String = t.split_whitespace().collect();
     compact.len() >= 8
@@ -454,8 +491,8 @@ fn check_common(body: &str) -> Result<serde_yaml_ng::Value, String> {
     }
     if is_link_list(t) {
         return Err(tr!(
-            "返回的是链接列表（base64），请换订阅类型",
-            "Got a base64 link list; change the subscription type"
+            "返回的是链接列表（base64），里面没有认得的节点链接",
+            "Got a base64 link list with no node links we recognize"
         )
         .into());
     }
@@ -619,6 +656,24 @@ mod tests {
             ),
             ("http://[fd00::1]:80/SECRET", "[fd00::1]"),
             ("http:///SECRET", "<invalid url>"),
+            // 节点链接整条就是口令，不留域名
+            ("vmess://QUJD 错", "… 错"),
+            ("解析 SS://SECRET@a.example:443#香港 失败", "解析 … 失败"),
+            (
+                r#"Get "naive+https://u:SECRET@a.example": EOF"#,
+                r#"Get "…": EOF"#,
+            ),
+            // 口令里可能有中文标点：到空白为止
+            ("hy2://SECRET，SECRET@a.example，超时", "…"),
+            (
+                "链接ss://SECRET\n链接trojan://SECRET@a.example",
+                "链接…\n链接…",
+            ),
+            // 协议名要整个对上，`wss` 不是 `ss`
+            (
+                "wss://a.example 用 ss:// 开头",
+                "wss://a.example 用 ss:// 开头",
+            ),
             // 不是网址的不动
             (
                 "地址要以 http:// 或 https:// 开头",
@@ -652,6 +707,10 @@ mod tests {
             // 协议不分大小写，手机键盘爱把头一个字母改成大写
             "Https://a.example.com/x",
             file.to_str().unwrap(),
+            // 节点链接直接当内容用
+            "vmess://QUJD",
+            "naive+https://u:p@a.example",
+            " SS://x@a.example:1#香港 01",
         ] {
             assert_eq!(check_url(ok), Ok(()), "{ok:?}");
         }
@@ -674,6 +733,18 @@ mod tests {
         }
     }
 
+    /// 粘贴的节点链接本身就是内容：不联网，也没什么可自动更新的
+    #[test]
+    fn pasted_links_are_their_own_content() {
+        let one = "trojan://pw@a.example:443#%E9%A6%99%E6%B8%AF";
+        let f = fetch(one, "ua", None).unwrap();
+        assert_eq!((f.body.as_str(), f.interval_h), (one, Some(0)));
+        assert_eq!(f.title.as_deref(), Some("香港"), "只有一条时用它的名称");
+        assert_eq!(host_of(one), "粘贴的链接");
+        let two = format!("{one} trojan://pw@b.example:443#b");
+        assert_eq!(fetch(&two, "ua", None).unwrap().title, None);
+    }
+
     #[test]
     fn check_clash_rejects_wrong_types() {
         assert!(check_clash("proxies: []").is_ok());
@@ -687,6 +758,12 @@ mod tests {
             check_clash("dm1lc3M6Ly94eHh4eHg=")
                 .unwrap_err()
                 .contains("链接列表")
+        );
+        // 全是认不得的链接（`mierus://`）：换类型也没用
+        assert!(
+            check_clash("bWllcnVzOi8veHh4eHg=")
+                .unwrap_err()
+                .contains("没有认得的节点链接")
         );
         assert!(check_clash("<html>x</html>").unwrap_err().contains("网页"));
         assert!(check_clash("port: 1").unwrap_err().contains("不是 Clash"));
@@ -768,6 +845,7 @@ mod tests {
         let err = |b: &str| check_singbox(b).unwrap_err();
         assert!(err("proxies: []").contains("mihomo 或 CantaBox"));
         assert!(err("dm1lc3M6Ly94eHh4eHg=").contains("链接列表"));
+        assert!(err("ss://x@a.example:1").contains("mihomo 或 CantaBox"));
         assert!(err("<html>x</html>").contains("网页"));
         assert!(err("{\"log\":{}}").contains("outbounds"));
         assert!(err("{broken").contains("JSON"));

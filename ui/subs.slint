@@ -4,6 +4,13 @@ import { AppButton, Card, Escape, FormItem, Icon, IconButton, Icons, Label, Mute
 import { Bridge, SubRow } from "bridge.slint";
 import { SubEditor } from "subedit.slint";
 
+/// 一行右边的图标：没有字，画大些才认得清
+component RowIcon inherits IconButton {
+    icon-size: 24px;
+    width: 36px;
+    height: 36px;
+}
+
 component SubItem inherits Escape {
     in property <SubRow> sub;
     in property <bool> divider;
@@ -76,6 +83,8 @@ component SubItem inherits Escape {
                     // 图标上写不下，进行中的样子在这里说；域名太长也不能把它挤掉
                     if root.state != "": Muted { text: " · " + root.state; }
                 }
+                // 单占一行：接在上一行后面的话，窄窗口里整个列表会被撑得横向滚动
+                if !root.confirming && root.sub.skipped > 0: Muted { text: @tr("跳过 {} 条认不出的链接", root.sub.skipped); overflow: elide; }
                 if root.sub.ratio >= 0 || root.sub.usage != "": HorizontalLayout {
                     spacing: 10px;
                     alignment: start;
@@ -100,7 +109,8 @@ component SubItem inherits Escape {
                             }
                         }
                     }
-                    Muted { text: root.sub.usage; color: Theme.level(root.sub.level); }
+                    // 进度条缩到底还放不下（数字大、英文长）才截：截不了的话整个列表会横向滚动
+                    Muted { text: root.sub.usage; color: Theme.level(root.sub.level); overflow: elide; }
                 }
                 if root.sub.error != "": Text {
                     text: @tr("上次更新失败：{}", root.sub.error);
@@ -113,12 +123,12 @@ component SubItem inherits Escape {
             }
             VerticalLayout {
                 alignment: center;
-                // 五个一直都在，用不了的变灰：每行上下对齐，换了当前订阅也不跳位置
+                // 六个一直都在，用不了的变灰：每行上下对齐，换了当前订阅也不跳位置
                 if !root.confirming: HorizontalLayout {
-                    spacing: 4px;
-                    IconButton {
+                    // 按钮自己在图标两边各留了 6px，不用再隔开；隔开的话最窄的窗口放不下六个
+                    spacing: 0px;
+                    RowIcon {
                         icon: "M12 3A9 9 0 1 0 12 21A9 9 0 1 0 12 3M8 12L11 15L16 9";
-                        icon-size: 16px;
                         label: @tr("把 {} 设为当前", root.sub.name);
                         // 切换中不禁用：禁用会丢键盘焦点，重复点击（点别的行也算）由 Rust 挡
                         enabled: !root.sub.active;
@@ -128,26 +138,23 @@ component SubItem inherits Escape {
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { Bridge.activate-sub(root.sub.id); }
                     }
-                    IconButton {
+                    RowIcon {
                         icon: "M20 11A8 8 0 0 0 5.5 7.5L4 9M4 5V9H8M4 13A8 8 0 0 0 18.5 16.5L20 15M20 19V15H16";
-                        icon-size: 16px;
                         label: @tr("更新 {}", root.sub.name);
                         enabled: !root.sub.busy && !root.locked;
                         reason: @tr("更新中…");
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { Bridge.update-sub(root.sub.id); }
                     }
-                    IconButton {
+                    RowIcon {
                         icon: Icons.pencil;
-                        icon-size: 16px;
                         label: @tr("编辑 {}", root.sub.name);
                         init => { if (root.refocus) { root.refocused(); self.focus(); } }
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { root.edit(); }
                     }
-                    IconButton {
+                    RowIcon {
                         icon: "M9 4C6.5 4 6.5 5.5 6.5 8S6 11.5 4 12C6 12.5 6.5 13.5 6.5 16S6.5 20 9 20M15 4C17.5 4 17.5 5.5 17.5 8S18 11.5 20 12C18 12.5 17.5 13.5 17.5 16S17.5 20 15 20";
-                        icon-size: 16px;
                         label: @tr("覆写 {}", root.sub.name);
                         // 它的配置结构不同，不过覆写
                         enabled: root.sub.kind != "sing-box";
@@ -155,9 +162,17 @@ component SubItem inherits Escape {
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { Bridge.edit-override(root.sub.id); }
                     }
-                    IconButton {
+                    RowIcon {
+                        icon: "M8 7L3 12L8 17M16 7L21 12L16 17";
+                        label: @tr("脚本 {}", root.sub.name);
+                        // 脚本改的也是 mihomo 那种结构
+                        enabled: root.sub.kind != "sing-box";
+                        reason: @tr("sing-box 订阅不过脚本");
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { Bridge.edit-sub-script(root.sub.id); }
+                    }
+                    RowIcon {
                         icon: Icons.trash;
-                        icon-size: 16px;
                         label: @tr("删除 {}", root.sub.name);
                         danger: true;
                         // 引擎也会拒绝
@@ -311,11 +326,11 @@ component AddForm inherits VerticalLayout {
             }
         }
         FormItem {
-            title: @tr("订阅地址或本地文件");
+            title: @tr("订阅地址、节点链接或本地文件");
             horizontal-stretch: 3;
             url := Input {
                 min-width: 120px;
-                label: @tr("订阅地址或本地文件");
+                label: @tr("订阅地址、节点链接或本地文件");
                 placeholder: "https://…";
                 text <=> Bridge.add-url;
                 invalid: Bridge.add-error != "";
@@ -455,7 +470,7 @@ export component SubsPage inherits VerticalLayout {
 
     if Bridge.editing.id == "" && Bridge.loaded && Bridge.subs.length == 0: Muted {
         vertical-stretch: 0;
-        text: @tr("还没有订阅。把机场给的订阅地址粘贴到上面，或选一个本地配置文件，再点“添加”");
+        text: @tr("还没有订阅。把机场给的订阅地址或节点链接粘贴到上面，或选一个本地配置文件，再点“添加”");
         font-size: 13px;
         wrap: word-wrap;
     }

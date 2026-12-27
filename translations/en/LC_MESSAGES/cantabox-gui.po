@@ -68,8 +68,8 @@ msgstr "Core status unknown"
 msgid "内核未运行"
 msgstr "Core not running"
 
-msgid "筛选主机、规则或节点"
-msgstr "Filter by host, rule or node"
+msgid "筛选主机、程序、规则或节点"
+msgstr "Filter by host, program, rule or node"
 
 msgid "筛选连接"
 msgstr "Filter connections"
@@ -149,8 +149,8 @@ msgstr "Direct"
 msgid "还没有订阅"
 msgstr "No subscriptions yet"
 
-msgid "添加一个订阅地址或本地配置文件，内核随即启动。"
-msgstr "Add a subscription address or a local config file and the core starts."
+msgid "添加订阅地址、节点链接或本地配置文件，内核随即启动。"
+msgstr "Add a subscription address, node links or a local config file and the core starts."
 
 msgid "添加订阅"
 msgstr "Add subscription"
@@ -311,6 +311,30 @@ msgstr "An extra port that only takes SOCKS proxy traffic; leave empty for none"
 msgid "允许局域网连接"
 msgstr "Allow LAN connections"
 
+msgid "旁路由"
+msgstr "Side router"
+
+msgid "作为旁路由"
+msgstr "Act as a side router"
+
+msgid "同一网络里的设备把网关和 DNS 填成这台电脑，就走代理"
+msgstr "Devices on the same network go through the proxy once their gateway and DNS are set to this computer"
+
+msgid "会一起打开 TUN；开关它会重启内核。内核没在跑时，这些设备上不了网"
+msgstr "This also turns on TUN, and switching it restarts the core. While the core is not running, those devices have no internet access"
+
+msgid "复制这台电脑的地址"
+msgstr "Copy the address of this computer"
+
+msgid "局域网网卡"
+msgstr "LAN interface"
+
+msgid "应用局域网网卡"
+msgstr "Apply LAN interface"
+
+msgid "别的设备接在哪个网络就选哪块；换网卡会重启内核"
+msgstr "Choose the interface on the network the other devices use; changing it restarts the core"
+
 msgid "锁定系统代理"
 msgstr "Lock system proxy"
 
@@ -395,11 +419,14 @@ msgstr "Name"
 msgid "订阅名称"
 msgstr "Subscription name"
 
-msgid "订阅地址或本地文件（留空不改）"
-msgstr "Address or local file (empty keeps it)"
+msgid "订阅地址、节点链接或本地文件（留空不改）"
+msgstr "Address, node link or local file (empty keeps it)"
 
-msgid "订阅地址或本地文件"
-msgstr "Address or local file"
+msgid "订阅地址、节点链接或本地文件"
+msgstr "Address, node link or local file"
+
+msgid "跳过 {} 条认不出的链接"
+msgstr "Unrecognized links skipped: {}"
 
 msgid "现为：{}"
 msgstr "Now: {}"
@@ -735,6 +762,9 @@ msgstr "This domain"
 msgid "域名及子域名"
 msgstr "With subdomains"
 
+msgid "此程序"
+msgstr "This program"
+
 msgid "去向"
 msgstr "Send to"
 
@@ -945,8 +975,8 @@ msgstr "Update it"
 msgid "去选一份"
 msgstr "Choose one"
 
-msgid "还没有订阅。把机场给的订阅地址粘贴到上面，或选一个本地配置文件，再点“添加”"
-msgstr "No subscriptions yet. Paste the address from your provider above, or choose a local config file, then click “Add”"
+msgid "还没有订阅。把机场给的订阅地址或节点链接粘贴到上面，或选一个本地配置文件，再点“添加”"
+msgstr "No subscriptions yet. Paste the address or node link from your provider above, or choose a local config file, then click “Add”"
 
 msgid "全局模式现在走直连"
 msgstr "Global mode is going direct"
@@ -1028,6 +1058,12 @@ msgstr "Overrides do not apply to sing-box subscriptions"
 
 msgid "覆写 {}"
 msgstr "Override for {}"
+
+msgid "sing-box 订阅不过脚本"
+msgstr "Scripts do not apply to sing-box subscriptions"
+
+msgid "脚本 {}"
+msgstr "Script for {}"
 
 msgid "启用 {}"
 msgstr "Enable {}"

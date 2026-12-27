@@ -17,10 +17,9 @@ pub struct Kernel {
     /// 内核跑在 TUN 服务（root）里时的套接字。服务位置的内核不是我们的子进程，
     /// 也不能由用户 kill，停止与重载都要经服务（3a 设计 §4.2）
     svc: Option<PathBuf>,
+    /// 服务起它时要告诉用户的话（旁路由时防火墙挡着转发之类）。接管来的没有
+    pub note: Option<String>,
 }
-
-#[cfg(target_os = "linux")]
-const LINUX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// 起内核的命令。`clean_env`：服务（root）用，不继承服务自己的环境，只给 `HOME`（3a 设计 §4.2）；
 /// 环境变量能改内核行为，例如 mihomo 的 `SAFE_PATHS` 会放宽“只能读写家目录”的限制（设计 §6 的报错原文）。
@@ -35,9 +34,9 @@ pub(crate) fn kernel_command(
     if clean_env {
         cmd.env_clear().env("HOME", home);
         // Linux：Go 的 exec.LookPath 在 PATH 为空时找不到 `ip`、`resolvectl` 等外部命令，TUN 配路由与 DNS 可能悄悄失败。
-        // 给固定的系统目录（都是 root 所有，不来自调用方；没有在真机上验证过是否必需，3b 报告）
+        // 给固定的系统目录（没单独验证过是否必需，3b 报告）
         #[cfg(target_os = "linux")]
-        cmd.env("PATH", LINUX_PATH);
+        cmd.env("PATH", crate::platform::linux::SYSTEM_PATH);
         // Windows 上 Go 程序没有 SystemRoot 找不到系统库（winsock 等），清环境时必须留着它
         #[cfg(windows)]
         if let Some(root) = std::env::var_os("SystemRoot") {
@@ -128,6 +127,7 @@ impl Kernel {
             child: Some(child),
             started: None,
             svc: None,
+            note: None,
         };
         started(k.proc_ref());
         // sing-box 首次启动要先下载远程规则集才应答，给久一点
@@ -164,6 +164,7 @@ impl Kernel {
         socket: &Path,
         config: &str,
         p: &RunParams,
+        gateway: Option<&str>,
     ) -> Result<Kernel, String> {
         let (state, same_proto) = service::probe(socket);
         match state {
@@ -178,8 +179,8 @@ impl Kernel {
             }
             ServiceState::Outdated => {
                 return Err(tr!(
-                    "TUN 服务版本过旧，请重新开启 TUN 以重装",
-                    "The TUN service is outdated; turn TUN on again to reinstall it"
+                    "TUN 服务版本过旧，请在设置页点“更新服务”",
+                    "The TUN service is outdated; click “Update service” in Settings"
                 )
                 .into());
             }
@@ -197,9 +198,10 @@ impl Kernel {
             port: p.controller_port,
             secret: p.secret.clone(),
             en: crate::i18n::en(),
+            gateway: gateway.map(String::from),
         };
         match service::call(socket, &req)? {
-            Resp::Started { pid } => Ok(Kernel {
+            Resp::Started { pid, note } => Ok(Kernel {
                 flavor: f,
                 api: Api {
                     port: p.controller_port,
@@ -209,6 +211,7 @@ impl Kernel {
                 child: None,
                 started: None,
                 svc: Some(socket.to_path_buf()),
+                note,
             }),
             Resp::Err(e) => Err(e),
             _ => Err(tr!(
@@ -234,6 +237,7 @@ impl Kernel {
             // 刚答过话，这个 pid 现在就是它
             started: crate::platform::process_started(r.pid),
             svc: svc.map(Path::to_path_buf),
+            note: None,
         })
     }
 
@@ -552,6 +556,7 @@ mod tests {
                 child: None,
                 started,
                 svc: None,
+                note: None,
             };
             assert!(k.exited());
             k.stop();
@@ -581,6 +586,7 @@ mod tests {
             child: Some(child),
             started: None,
             svc: None,
+            note: None,
         };
         let deadline = Instant::now() + Duration::from_secs(3);
         while !k.exited() && Instant::now() < deadline {
@@ -618,7 +624,8 @@ mod tests {
         let _g = StopSvc(o.socket.clone());
         let e = env();
         let cfg = std::fs::read_to_string(&e.cfg).unwrap();
-        let mut k = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params).unwrap();
+        let mut k =
+            Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params, None).unwrap();
         assert!(k.in_service());
         assert!(k.api.alive());
         assert!(!k.exited());
@@ -648,7 +655,7 @@ mod tests {
         let _g = StopSvc(o.socket.clone());
         let e = env();
         let cfg = std::fs::read_to_string(&e.cfg).unwrap();
-        let k = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params).unwrap();
+        let k = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params, None).unwrap();
         let info = k.proc_ref();
         std::mem::forget(k); // 模拟托盘被杀：服务和内核仍在
         let mut k2 =
@@ -673,7 +680,8 @@ mod tests {
         let _g = StopSvc(o.socket.clone());
         let e = env();
         let cfg = std::fs::read_to_string(&e.cfg).unwrap();
-        let mut k = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params).unwrap();
+        let mut k =
+            Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params, None).unwrap();
         k.api.port = free_port(); // 控制接口“没应答”
         assert!(!k.exited(), "服务说它在跑，就没退出");
         Command::new("kill")
@@ -697,14 +705,15 @@ mod tests {
         let _g = StopSvc(o.socket.clone());
         let e = env();
         let cfg = std::fs::read_to_string(&e.cfg).unwrap();
-        let mut old = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params).unwrap();
+        let mut old =
+            Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params, None).unwrap();
         let p2 = RunParams {
             controller_port: free_port(),
             secret: "sek2".into(),
             ..Default::default()
         };
         let cfg2 = build("proxies: []\nrules: []\n", &e.settings, &p2).unwrap();
-        let new = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg2, &p2).unwrap();
+        let new = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg2, &p2, None).unwrap();
         old.stop();
         assert!(new.api.alive(), "过时句柄停掉了新内核");
         assert!(svc_running(&o.socket));
@@ -716,7 +725,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let e = env();
         let spawn = |socket: &Path| {
-            Kernel::spawn_in_service(Flavor::Mihomo, socket, "", &e.params)
+            Kernel::spawn_in_service(Flavor::Mihomo, socket, "", &e.params, None)
                 .err()
                 .expect("没有服务应当失败")
         };
@@ -746,7 +755,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let e = env();
         let spawn = |socket: &Path| {
-            Kernel::spawn_in_service(Flavor::Mihomo, socket, "", &e.params)
+            Kernel::spawn_in_service(Flavor::Mihomo, socket, "", &e.params, None)
                 .err()
                 .expect("服务不可用应当失败")
         };
@@ -783,7 +792,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let socket = d.path().join("s.sock");
         let seen = crate::service::testing::fake(&socket, "0.0.0");
-        let k = Kernel::spawn_in_service(Flavor::Mihomo, &socket, "", &env().params);
+        let k = Kernel::spawn_in_service(Flavor::Mihomo, &socket, "", &env().params, None);
         assert!(k.is_ok(), "{:?}", k.err());
         assert!(seen.lock().unwrap().contains(&"Start"));
     }
@@ -815,6 +824,7 @@ mod tests {
             child: Some(child),
             started: None,
             svc: None,
+            note: None,
         };
         // 等 trap 装好再停，不然 SIGTERM 落在装 trap 之前会直接杀死 sh
         let deadline = Instant::now() + Duration::from_secs(3);

@@ -1,4 +1,4 @@
-//! 用户自己的改动：覆写和全局脚本，怎么读、怎么用在订阅上。
+//! 用户自己的改动：覆写和脚本，怎么读、怎么用在订阅上。
 use super::apply::new_config;
 use super::{Engine, Inner};
 use crate::config::script::Script;
@@ -19,23 +19,25 @@ pub struct ScriptInfo {
     pub error: Option<String>,
 }
 
-/// 用户自己的改动：两份覆写和开着的全局脚本现在的内容
+/// 用户自己的改动：两份覆写、开着的全局脚本、订阅自己的脚本现在的内容
 #[derive(Default, Clone, PartialEq)]
 pub(super) struct Custom {
     global: Text,
     own: Text,
     scripts: Vec<(ScriptMeta, Result<String, String>)>,
+    own_script: Text,
 }
 
 impl Engine {
     fn read_custom(&self, s: &Settings, sub: &SubMeta) -> Custom {
-        let read = |own| {
-            let text = self.store.read_override(own).transpose()?;
+        let text = |read: std::io::Result<Option<String>>| -> Text {
+            let text = read.transpose()?;
             Some(text.map_err(|e| trf!("读不了：{e}", "cannot read it: {e}")))
         };
         Custom {
-            global: read(None),
-            own: read(Some(&sub.id)),
+            global: text(self.store.read_override(None)),
+            own: text(self.store.read_override(Some(&sub.id))),
+            own_script: text(self.store.read_sub_script(&sub.id)),
             scripts: self
                 .store
                 .scripts(s)
@@ -51,7 +53,7 @@ impl Engine {
         }
     }
 
-    /// 把覆写和全局脚本用在订阅上（第七阶段设计 §3.1、5a 设计 §3）；都没有就原样返回
+    /// 把覆写和脚本用在订阅上（第七阶段设计 §3.1、5a 设计 §3）；都没有就原样返回
     pub(super) fn customized(
         &self,
         g: &mut Inner,
@@ -71,15 +73,17 @@ impl Engine {
         };
         let r = text(Part::Global, &c.global).and_then(|global| {
             let own = text(Part::Own, &c.own)?;
-            let scripts = c.scripts.iter().enumerate().map(|(i, (_, source))| {
+            // 订阅自己的接在全局的后面，合计的时限也就一起算了
+            let all = c.scripts.iter().map(|(_, source)| source);
+            let scripts = all.chain(&c.own_script).enumerate().map(|(i, source)| {
                 Ok(Script {
                     source: source.clone().map_err(|e| (Part::Script(i), e))?,
                     profile: sub.name.clone(),
                 })
             });
             let scripts = scripts.collect::<Result<Vec<_>, (Part, String)>>()?;
-            let cantabox = sub.kind == "cantabox";
-            config::customize(&body, global.as_deref(), own.as_deref(), &scripts, cantabox)
+            let superset = sub.superset();
+            config::customize(&body, global.as_deref(), own.as_deref(), &scripts, superset)
         });
         r.map_err(|(part, e)| {
             let (slot, e) = match part {
@@ -92,22 +96,28 @@ impl Engine {
                     &mut g.sub_override_error,
                     trf!("订阅覆写出错：{e}", "Subscription override failed: {e}"),
                 ),
-                Part::Script(i) => {
-                    let m = &c.scripts[i].0;
-                    let name = &m.name;
-                    g.script_error = Some((m.id.clone(), e.clone()));
-                    return trf!(
-                        "全局脚本“{name}”出错：{e}",
-                        "Global script “{name}” failed: {e}"
-                    );
-                }
+                Part::Script(i) => match c.scripts.get(i) {
+                    Some((m, _)) => {
+                        let name = &m.name;
+                        g.script_error = Some((m.id.clone(), e.clone()));
+                        return trf!(
+                            "全局脚本“{name}”出错：{e}",
+                            "Global script “{name}” failed: {e}"
+                        );
+                    }
+                    // 排在全局脚本后面的那一个是订阅自己的
+                    None => (
+                        &mut g.sub_override_error,
+                        trf!("订阅脚本出错：{e}", "Subscription script failed: {e}"),
+                    ),
+                },
             };
             *slot = Some(e.clone());
             e
         })
     }
 
-    /// 当前订阅，要是它过覆写和全局脚本的话：sing-box 订阅的配置结构不同，不过（设计 §4）
+    /// 当前订阅，要是它过覆写和脚本的话：sing-box 订阅的配置结构不同，不过（设计 §4）
     pub(super) fn customizable(&self, s: &Settings) -> Option<SubMeta> {
         let sub = self.find_sub(s.active.as_deref()?)?;
         (sub.kind != "singbox").then_some(sub)
@@ -349,6 +359,52 @@ mod tests {
             assert!(r.is_err(), "{what}");
         }
         assert_eq!(list().len(), 1);
+    }
+
+    /// 订阅自己的脚本排在全局脚本之后，只改这一份；坏了算在订阅头上
+    #[test]
+    fn a_subscription_script_runs_last() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let a = t.eng.add_sub("甲", &url, "mihomo", None).unwrap().id();
+        let url_b = format!("{url}?b");
+        let b = t.eng.add_sub("乙", &url_b, "mihomo", None).unwrap().id();
+        let rule = |r: &str| {
+            format!("function main(c) {{ c.rules.unshift('DOMAIN,{r},DIRECT'); return c }}")
+        };
+        let write = |id: &str, text: &str| t.store.write_sub_script(id, Some(text)).unwrap();
+        add_script(&t, "全局", &rule("g"));
+        write(&a, &rule("own"));
+        assert!(t.eng.poll_custom());
+        let both = ["own>DIRECT", "g>DIRECT", ">PROXY"];
+        assert_eq!(rules_of(&t.eng), both);
+        assert!(!t.eng.poll_custom(), "内容没变不重新应用");
+
+        t.eng.activate(&b).unwrap();
+        assert_eq!(rules_of(&t.eng), ["g>DIRECT", ">PROXY"]);
+        t.eng.activate(&a).unwrap();
+
+        write(&a, "function main(c) { oops() }");
+        assert!(t.eng.poll_custom());
+        let st = t.eng.status();
+        assert_eq!(rules_of(&t.eng), both, "仍是上一份配置");
+        let e = st.sub_override_error.expect("要有原因");
+        assert!(e.contains("订阅脚本出错") && e.contains("oops"), "{e}");
+        assert_eq!(
+            (st.scripts[0].error.clone(), st.override_error),
+            (None, None)
+        );
+        assert!(!t.eng.poll_custom(), "坏脚本不反复应用");
+
+        write(&a, " \n");
+        assert!(t.eng.poll_custom());
+        assert_eq!(rules_of(&t.eng), ["g>DIRECT", ">PROXY"], "清空等于没有脚本");
+        let st = t.eng.status();
+        assert_eq!((st.error, st.sub_override_error), (None, None));
+
+        write(&b, &rule("b"));
+        t.eng.remove_sub(&b).unwrap();
+        assert!(!t.store.sub_script_path(&b).exists(), "跟着订阅删掉");
     }
 
     #[test]

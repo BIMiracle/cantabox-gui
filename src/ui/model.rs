@@ -632,6 +632,84 @@ pub fn lan_text(addrs: &[std::net::Ipv4Addr], port: u16) -> (String, String) {
     (text, first.clone())
 }
 
+/// “允许局域网连接”下面那一行，同 `lan_text`。旁路由在用时（`side` 是选定的网卡）入口跟着变：mihomo 只开在
+/// 那块网卡上，sing-box 订阅只听本机，再给地址就是让人填一个连不上的
+pub fn lan_hint(
+    devs: &[(String, std::net::Ipv4Addr)],
+    port: u16,
+    side: Option<&str>,
+    singbox: bool,
+) -> (String, String) {
+    if side.is_some() && singbox {
+        let none = tr!(
+            "旁路由下 sing-box 订阅不开局域网代理端口",
+            "As a side router, a sing-box subscription opens no proxy port on the network"
+        );
+        return (none.into(), String::new());
+    }
+    let chosen = devs.iter().filter(|(n, _)| side.is_none_or(|s| n == s));
+    let addrs: Vec<_> = chosen.map(|d| d.1).collect();
+    lan_text(&addrs, port)
+}
+
+/// 旁路由那一行：(别的设备该填什么, 点“复制”拿到的, 要提醒的话)。提醒和开关无关：停用时系统开关没还原成
+/// 也在这里说
+pub fn gateway_text(st: &Status) -> (String, String, String) {
+    let note = st.gateway_note.clone().unwrap_or_default();
+    let say = |line: &str| (line.to_string(), String::new());
+    let (line, copy) = match st.gateway_addrs.first() {
+        _ if !st.gateway => Default::default(),
+        _ if !st.tun => say(tr!(
+            "TUN 关着，没有生效",
+            "TUN is off, so this has no effect"
+        )),
+        Some(first) => {
+            let all: Vec<String> = st.gateway_addrs.iter().map(ToString::to_string).collect();
+            let line = trf!(
+                "网关和 DNS 都填 {}",
+                "Set both the gateway and DNS to {}",
+                all.join(tr!(" 或 ", " or "))
+            );
+            (line, first.to_string())
+        }
+        None if !st.running => say(tr!(
+            "内核没在跑，现在没法用",
+            "The core is not running, so this is not working now"
+        )),
+        None => say(tr!("没有连上局域网", "Not connected to a local network")),
+    };
+    (line, copy, note)
+}
+
+/// “局域网网卡”：(可选的几块, 现在显示哪块)。一块网卡几个地址只列一次；存着的那块拔了也留着，好换一块。
+/// `default` 是默认路由那块：还没选过时先显示它，打开时记下的就是它
+pub fn gateway_nics(
+    devs: &[(String, std::net::Ipv4Addr)],
+    saved: &str,
+    default: Option<&str>,
+) -> (Vec<String>, String) {
+    let mut list: Vec<String> = Vec::new();
+    for name in devs.iter().map(|d| d.0.as_str()).chain([saved]) {
+        if !name.is_empty() && !list.iter().any(|n| n == name) {
+            list.push(name.into());
+        }
+    }
+    let shown = match (saved, default) {
+        ("", Some(d)) => d.to_string(),
+        // 只有一块就是它：默认路由走隧道、拨号时按默认路由找不到出口网卡，而这时界面上没有可选的
+        ("", None) if list.len() == 1 => list[0].clone(),
+        _ => saved.into(),
+    };
+    (list, shown)
+}
+
+/// 下拉框现在该显示哪块。`now` 是选着的，`applied` 是上次刷新时存着的那块：两者不同说明挑了还没应用，定时刷新
+/// 不能盖掉它
+pub fn shown_nic(now: &str, applied: &str, saved: &str, nics: &[String]) -> String {
+    let picked = now != applied && nics.iter().any(|n| n == now);
+    if picked { now.into() } else { saved.into() }
+}
+
 /// 端口输入框。和引擎用同一个范围，当场就能说清。`can_close`：空着或填 0 是关掉
 pub fn parse_port(s: &str, can_close: bool) -> Result<u16, String> {
     if can_close && matches!(s.trim(), "" | "0") {
@@ -874,6 +952,10 @@ mod tests {
             relay: None,
             mode_switch: true,
             tun: false,
+            gateway: false,
+            gateway_dev: String::new(),
+            gateway_note: None,
+            gateway_addrs: vec![],
             service: crate::service::ServiceState::NotInstalled,
             scripts: vec![],
             applied: 0,
@@ -1323,6 +1405,124 @@ mod tests {
         ] {
             let (text, copy) = lan_text(&addrs, 7890);
             assert_eq!((text.as_str(), copy.as_str()), want);
+        }
+    }
+
+    #[test]
+    fn gateway_text_cases() {
+        let ip = |s: &str| s.parse().unwrap();
+        let mut st = status(true, None, Some("a"));
+        (st.tun, st.gateway) = (true, true);
+        st.gateway_addrs = vec![ip("192.168.1.5")];
+        let check = |st: &Status, want: (&str, &str, &str)| {
+            let (line, copy, note) = gateway_text(st);
+            assert_eq!((line.as_str(), copy.as_str(), note.as_str()), want);
+        };
+        check(&st, ("网关和 DNS 都填 192.168.1.5", "192.168.1.5", ""));
+        // 一块网卡两个地址：都说，复制头一个
+        st.gateway_addrs.push(ip("10.0.0.2"));
+        let both = "网关和 DNS 都填 192.168.1.5 或 10.0.0.2";
+        check(&st, (both, "192.168.1.5", ""));
+        // 没连上局域网：不给地址，也不给“复制”
+        st.gateway_addrs.clear();
+        check(&st, ("没有连上局域网", "", ""));
+        st.running = false;
+        check(&st, ("内核没在跑，现在没法用", "", ""));
+        st.tun = false;
+        check(&st, ("TUN 关着，没有生效", "", ""));
+        // 开关关着什么都不说；有提示照样说（停用时系统开关没还原成），整段给，不只第一行
+        st.gateway = false;
+        check(&st, ("", "", ""));
+        st.gateway_note = Some("甲\n乙".into());
+        check(&st, ("", "", "甲\n乙"));
+    }
+
+    #[test]
+    fn shown_nic_cases() {
+        let nics = ["eth0".to_string(), "wlan0".to_string()];
+        for (now, applied, saved, want) in [
+            // 还没显示过
+            ("", "", "eth0", "eth0"),
+            // 没挑过别的：跟着存着的走
+            ("eth0", "eth0", "wlan0", "wlan0"),
+            // 挑了还没应用：定时刷新别盖掉
+            ("wlan0", "eth0", "eth0", "wlan0"),
+            // 应用成了
+            ("wlan0", "eth0", "wlan0", "wlan0"),
+            // 挑的那块没了
+            ("usb0", "eth0", "eth0", "eth0"),
+        ] {
+            assert_eq!(
+                shown_nic(now, applied, saved, &nics),
+                want,
+                "{now} {applied} {saved}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_nics_cases() {
+        let devs = |names: &[&str]| -> Vec<(String, std::net::Ipv4Addr)> {
+            let ip = |i| std::net::Ipv4Addr::new(192, 168, 1, i);
+            let named = names.iter().zip(1..);
+            named.map(|(n, i)| (n.to_string(), ip(i))).collect()
+        };
+        for (names, saved, default, list, shown) in [
+            (
+                &["eth0", "eth0", "wlan0"][..],
+                "",
+                Some("wlan0"),
+                &["eth0", "wlan0"][..],
+                "wlan0",
+            ),
+            (
+                &["eth0", "wlan0"],
+                "eth0",
+                Some("wlan0"),
+                &["eth0", "wlan0"],
+                "eth0",
+            ),
+            // 存着的那块拔了也留着，好换一块
+            (&["eth0"], "usb0", Some("eth0"), &["eth0", "usb0"], "usb0"),
+            // 只有一块：默认路由走隧道时也定得下来
+            (&["eth0"], "", None, &["eth0"], "eth0"),
+            (&["eth0", "wlan0"], "", None, &["eth0", "wlan0"], ""),
+            (&[], "", None, &[], ""),
+        ] {
+            let got = gateway_nics(&devs(names), saved, default);
+            let want = (
+                list.iter().map(|n| n.to_string()).collect(),
+                shown.to_string(),
+            );
+            assert_eq!(got, want, "{names:?} {saved} {default:?}");
+        }
+    }
+
+    /// 旁路由在用时入口跟着变：mihomo 只开在选定那块网卡上，sing-box 订阅只听本机
+    #[test]
+    fn lan_hint_follows_the_side_router() {
+        let ip = |s: &str| s.parse().unwrap();
+        let devs = [
+            ("eth0".to_string(), ip("192.168.1.5")),
+            ("wlan0".to_string(), ip("10.0.0.2")),
+        ];
+        let all = (
+            "其他设备填 192.168.1.5:7890 或 10.0.0.2:7890",
+            "192.168.1.5:7890",
+        );
+        let none = ("旁路由下 sing-box 订阅不开局域网代理端口", "");
+        for (side, singbox, want) in [
+            (None, false, all),
+            (None, true, all),
+            (
+                Some("wlan0"),
+                false,
+                ("其他设备填 10.0.0.2:7890", "10.0.0.2:7890"),
+            ),
+            (Some("wlan0"), true, none),
+        ] {
+            let (text, copy) = lan_hint(&devs, 7890, side, singbox);
+            assert_eq!((text.as_str(), copy.as_str()), want, "{side:?} {singbox}");
         }
     }
 

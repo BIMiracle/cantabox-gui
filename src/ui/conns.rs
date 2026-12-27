@@ -1,5 +1,6 @@
 //! 连接页：`/connections` 快照 → 活动与已关闭两张表。纯函数。
-use crate::config::overlay::{Match, rule_line};
+use crate::config::overlay::{Match, rule_line, unprintable};
+use crate::kernel::Flavor;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -14,7 +15,7 @@ pub struct Conn {
     pub host: String,
     /// 从策略组到节点
     pub chain: String,
-    /// 命中的规则 · 协议
+    /// 程序 · 命中的规则 · 协议
     pub detail: String,
     pub up: u64,
     pub down: u64,
@@ -28,6 +29,7 @@ pub struct Conn {
 pub struct Key {
     pub domain: String,
     pub ip: String,
+    pub process: String,
 }
 
 impl Conn {
@@ -39,7 +41,8 @@ impl Conn {
     }
 }
 
-pub fn parse(v: &Value) -> Vec<Conn> {
+/// `relay`：正用着 sing-box 中转（兼容模式）
+pub fn parse(v: &Value, relay: bool) -> Vec<Conn> {
     v["connections"]
         .as_array()
         .into_iter()
@@ -70,11 +73,13 @@ pub fn parse(v: &Value) -> Vec<Conn> {
             let rule = format!("{} {}", text(&c["rule"]), text(&c["rulePayload"]));
             let rule = rule.split(" => ").next().unwrap_or("").trim();
             let network = text(&m["network"]).to_uppercase();
+            // 只管显示：换行之类会把这一行撑开。规则匹配用的值在 `key` 里，带这些的本来就不给
+            let process = process_name(m).replace(unprintable, " ");
             Some(Conn {
                 id: c["id"].as_str()?.into(),
                 host: format!("{host}:{port}"),
                 chain: chain.join(" → "),
-                detail: [rule, &network]
+                detail: [&process, rule, &network]
                     .into_iter()
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
@@ -82,7 +87,7 @@ pub fn parse(v: &Value) -> Vec<Conn> {
                 up: c["upload"].as_u64().unwrap_or(0),
                 down: c["download"].as_u64().unwrap_or(0),
                 start: c["start"].as_str().and_then(unix_secs),
-                key: rule_key(m),
+                key: rule_key(m, relay),
             })
         })
         .collect()
@@ -94,7 +99,7 @@ pub fn totals(v: &Value) -> Option<(u64, u64)> {
 }
 
 /// 按域名连过来的不给 IP：那个地址是后面的规则解析出来的，放在最前面的 IP 规则匹配不到（实测）
-fn rule_key(metadata: &Value) -> Key {
+fn rule_key(metadata: &Value, relay: bool) -> Key {
     let text = |key: &str| metadata[key].as_str().unwrap_or("");
     let (host, sniffed) = (text("host"), text("sniffHost"));
     // 有的入站把 IP 也写在 host 里
@@ -107,6 +112,11 @@ fn rule_key(metadata: &Value) -> Key {
         Ok(_) => value.to_string(),
         Err(_) => String::new(),
     };
+    // 中转自己的连接按程序加规则没有用：`config::relay_rule` 排在覆写规则之前。内核比程序名不分大小写
+    let mut process = process_name(metadata);
+    if relay && process.eq_ignore_ascii_case(Flavor::SingBox.exe()) {
+        process.clear();
+    }
     Key {
         // 有嗅探结果时规则按它匹配
         domain: usable(
@@ -114,7 +124,26 @@ fn rule_key(metadata: &Value) -> Key {
             if sniffed.is_empty() { name } else { sniffed },
         ),
         ip: usable(Match::Ip, ip),
+        process: usable(Match::Process, &process),
     }
+}
+
+/// mihomo 直接给程序名；sing-box 只给路径，后面可能跟着“ (用户名)”，查不到时只给一个用户编号
+fn process_name(metadata: &Value) -> String {
+    let text = |key: &str| metadata[key].as_str().unwrap_or("");
+    let mut name = text("process");
+    if name.is_empty() {
+        let path = text("processPath");
+        // Windows 的 `Program Files (x86)` 里也有 " ("，只去掉结尾的那一段
+        let path = path
+            .rsplit_once(" (")
+            .filter(|(_, user)| user.ends_with(')'))
+            .map_or(path, |(path, _)| path);
+        // 不带分隔符的是用户编号
+        name = path.rsplit_once(['/', '\\']).map_or("", |(_, name)| name);
+    }
+    // Linux 上程序升级后还在跑，读到的可执行文件名带着这个尾巴；重启它之后就没有了，规则按没有的写
+    name.strip_suffix(" (deleted)").unwrap_or(name).into()
 }
 
 /// RFC 3339 → Unix 秒。内核的连接开始时间只有这一种写法，不为它引日期库
@@ -330,7 +359,7 @@ mod tests {
     use std::time::Duration;
 
     fn list(json: &str) -> Vec<Conn> {
-        parse(&serde_json::from_str(json).unwrap())
+        parse(&serde_json::from_str(json).unwrap(), false)
     }
 
     #[test]
@@ -355,6 +384,7 @@ mod tests {
                 key: Key {
                     domain: "www.youtube.com".into(),
                     ip: String::new(),
+                    process: String::new(),
                 },
             }]
         );
@@ -448,6 +478,94 @@ mod tests {
             let key = &c[0].key;
             assert_eq!((&*key.domain, &*key.ip), (domain, ip), "{meta}");
         }
+        // 程序名和域名各认各的；只剩程序名也能加规则
+        for (meta, domain, process) in [
+            (
+                r#""host":"a.example","process":"curl""#,
+                "a.example",
+                "curl",
+            ),
+            (
+                r#""host":"","destinationIP":"198.18.0.9","processPath":"/usr/bin/curl (me)""#,
+                "",
+                "curl",
+            ),
+            // 写不进规则的名字不给
+            (r#""host":"a.example","process":"a,b""#, "a.example", ""),
+        ] {
+            let c = list(&format!(
+                r#"{{"connections":[{{"id":"x","metadata":{{{meta}}}}}]}}"#
+            ));
+            let key = &c[0].key;
+            assert_eq!((&*key.domain, &*key.process), (domain, process), "{meta}");
+            assert_ne!(*key, Key::default(), "{meta}");
+        }
+    }
+
+    /// 兼容模式下中转自己的连接不给“此程序”：我们插的直连规则排在覆写前面，加了也不会命中
+    #[test]
+    fn the_relay_is_not_offered_as_a_program() {
+        let exe = Flavor::SingBox.exe();
+        for (relay, program, want) in [
+            (true, exe, ""),
+            (true, "curl", "curl"),
+            // 没有中转时它就是用户自己在跑的一个程序
+            (false, exe, exe),
+        ] {
+            let v = serde_json::json!({"connections": [
+                {"id": "x", "metadata": {"host": "a.example", "process": program}}
+            ]});
+            let c = &parse(&v, relay)[0];
+            assert_eq!(
+                (&*c.key.domain, &*c.key.process),
+                ("a.example", want),
+                "{relay} {program}"
+            );
+            assert!(c.detail.starts_with(program), "{}", c.detail);
+        }
+    }
+
+    /// mihomo 直接给名字；sing-box 只有路径，后面可能跟着用户名，查不到时只有用户编号
+    #[test]
+    fn process_name_cases() {
+        for (meta, want) in [
+            (r#"{"process":"Safari"}"#, "Safari"),
+            (
+                r#"{"process":"Chrome Helper (GPU)","processPath":"/a/Chrome Helper (GPU)"}"#,
+                "Chrome Helper (GPU)",
+            ),
+            (
+                r#"{"processPath":"/Applications/A b.app/Contents/MacOS/A b (me)"}"#,
+                "A b",
+            ),
+            (
+                r#"{"processPath":"C:\\Program Files (x86)\\x\\a.exe"}"#,
+                "a.exe",
+            ),
+            // Linux 上程序升级后还在跑
+            (r#"{"process":"firefox (deleted)"}"#, "firefox"),
+            (
+                r#"{"processPath":"/usr/lib/firefox/firefox (deleted) (me)"}"#,
+                "firefox",
+            ),
+            (r#"{"processPath":"501"}"#, ""),
+            (r#"{"process":"","processPath":""}"#, ""),
+            ("{}", ""),
+        ] {
+            let meta: Value = serde_json::from_str(meta).unwrap();
+            assert_eq!(process_name(&meta), want, "{meta}");
+        }
+        // 写在那一行上，连接页能按它筛
+        let c = list(
+            r#"{"connections":[{"id":"x","rule":"DOMAIN","rulePayload":"a",
+          "metadata":{"process":"Safari","network":"tcp"}}]}"#,
+        );
+        assert_eq!(c[0].detail, "Safari · DOMAIN a · TCP");
+        assert!(c[0].matches("safari"));
+        // 程序名里的换行不能把那一行撑开；规则用的值不动，带换行的本来就写不进规则
+        let c = list(r#"{"connections":[{"id":"x","metadata":{"process":"a\nb\u2028c"}}]}"#);
+        assert_eq!(c[0].detail, "a b c");
+        assert_eq!(c[0].key.process, "");
     }
 
     #[test]

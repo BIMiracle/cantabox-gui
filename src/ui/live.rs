@@ -444,7 +444,8 @@ fn poll_connections(shared: Arc<Shared>) {
             };
             if let Some(v) = read {
                 *shared.totals.lock().unwrap() = conns::totals(&v);
-                let list = conns::parse(&v);
+                let relay = shared.relay.lock().unwrap().is_some();
+                let list = conns::parse(&v, relay);
                 let mut c = shared.conns.lock().unwrap();
                 c.0.update(list, Instant::now(), now_secs());
                 c.1 += 1;
