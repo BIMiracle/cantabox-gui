@@ -402,10 +402,18 @@ pub fn others_in(nics: &Path, dev: &str) -> Result<Vec<String>, String> {
                 "Cannot list the network interfaces: {e}"
             )
         })?;
+    // 网桥端口、bond 成员：内核看到的流量从上层网卡进来。只有 `master` 的（VRF 成员、OVS 内部口）自己就收得到包
+    let port = |p: &Path| p.join("brport").exists() || p.join("bonding_slave").exists();
+    if port(&nics.join(dev)) {
+        return Err(trf!(
+            "{dev} 挂在网桥或 bond 上，旁路由要选那个网桥或 bond",
+            "{dev} is a bridge or bond port; choose the bridge or bond instead"
+        ));
+    }
     let nics: Vec<String> = entries
         .into_iter()
-        // 挂在网桥、bond 上的（有 `master`）不列：内核看到的流量从上层网卡进来，而 `vnetN` 之类随虚拟机来来去去
-        .filter(|e| e.path().is_dir() && !e.path().join("master").exists())
+        // `vnetN` 之类随虚拟机来来去去，列进来的话每变一次重起一次内核
+        .filter(|e| e.path().is_dir() && !port(&e.path()))
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| name_ok(n))
         .collect();
@@ -1236,14 +1244,21 @@ mod tests {
         assert!(check_dev(&root, &long[..15]).is_err(), "系统里没有");
     }
 
-    /// 挂在网桥、bond 上的（有 `master`）不列：流量从上层网卡进来，libvirt 的 `vnetN` 之类来来去去不该重起内核
+    /// 网桥端口、bond 成员不列：流量从上层网卡进来，libvirt 的 `vnetN` 之类来来去去不该重起内核。只有 `master` 的
+    /// （VRF 成员、OVS 的内部口）自己就收得到包，照样要排除。它们也不能选作旁路由网卡：规则里的 `iif` 匹配不到
     #[test]
-    fn enslaved_nics_are_left_out() {
-        let (_d, root, f, _) = fake(&["eth0", "eth1", "vnet0", "br0", "wlan0"], true);
-        for n in ["eth0", "eth1", "vnet0"] {
-            std::fs::create_dir(nics_dir(&root).join(n).join("master")).unwrap();
+    fn bridge_and_bond_ports_are_left_out() {
+        let (_d, root, f, _) = fake(&["eth0", "eth1", "vnet0", "br-ex", "br0"], true);
+        let mark = |n: &str, leaf: &str| {
+            std::fs::create_dir(nics_dir(&root).join(n).join(leaf)).unwrap();
+        };
+        mark("eth1", "brport");
+        mark("vnet0", "bonding_slave");
+        mark("br-ex", "master");
+        assert_eq!(others(&f.sys(), "eth0").unwrap(), ["br-ex", "br0"]);
+        for port in ["eth1", "vnet0"] {
+            assert!(others(&f.sys(), port).is_err(), "{port}");
         }
-        assert_eq!(others(&f.sys(), "eth0").unwrap(), ["br0", "wlan0"]);
     }
 
     /// 有一步做不成：前面改过的还原，返回错误

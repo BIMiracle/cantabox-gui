@@ -258,7 +258,7 @@ g={record}; keep=
 if [ -f "$g" ] && grep -qF "\"boot\":\"$(cat {boot} 2>/dev/null)\"" "$g"; then
   grep -qF '"ipv4/ip_forward":"1"' "$g" || {{ grep -qF '"ipv4/ip_forward":"0"' "$g" && echo 0 > {v4}; }} || keep=1
   if grep -qF '"ipv6/conf/all/forwarding":"0"' "$g"; then echo 0 > {v6} || keep=1; fi
-  kv=$(grep -oE '"ipv[46]/conf/[^/"]+/[a-z_]+":"-?[0-9]+"' "$g")
+  kv=$(grep -oE '"ipv[46]/conf/[^/"]+/(forwarding|rp_filter|accept_redirects|accept_ra)":"-?[0-9]+"' "$g")
   {{ echo "$kv" | grep '/conf/all/'; echo "$kv" | grep '/conf/default/'; echo "$kv" | grep -vE '/conf/(all|default)/'; }} |
     while IFS='"' read -r _ key _ value _; do
       if [ -f {net}/"$key" ]; then echo "$value" > {net}/"$key"; fi
@@ -720,7 +720,7 @@ g='/opt/cantabox/gateway.json'; keep=
 if [ -f "$g" ] && grep -qF "\"boot\":\"$(cat '/proc/sys/kernel/random/boot_id' 2>/dev/null)\"" "$g"; then
   grep -qF '"ipv4/ip_forward":"1"' "$g" || { grep -qF '"ipv4/ip_forward":"0"' "$g" && echo 0 > '/proc/sys/net/ipv4/ip_forward'; } || keep=1
   if grep -qF '"ipv6/conf/all/forwarding":"0"' "$g"; then echo 0 > '/proc/sys/net/ipv6/conf/all/forwarding' || keep=1; fi
-  kv=$(grep -oE '"ipv[46]/conf/[^/"]+/[a-z_]+":"-?[0-9]+"' "$g")
+  kv=$(grep -oE '"ipv[46]/conf/[^/"]+/(forwarding|rp_filter|accept_redirects|accept_ra)":"-?[0-9]+"' "$g")
   { echo "$kv" | grep '/conf/all/'; echo "$kv" | grep '/conf/default/'; echo "$kv" | grep -vE '/conf/(all|default)/'; } |
     while IFS='"' read -r _ key _ value _; do
       if [ -f '/proc/sys/net'/"$key" ]; then echo "$value" > '/proc/sys/net'/"$key"; fi
@@ -816,6 +816,19 @@ rm -rf '/opt/cantabox'
                 keep: true,
                 after: (Some("1"), "1"),
                 restored: false,
+            },
+            // 记录里混进了不认的键名（只有 root 写得了，多半是坏了）：不写，不能借 `..` 把刚关掉的转发又打开
+            Case {
+                was: ("0", "0"),
+                record: true,
+                then: |_, g| {
+                    let t = std::fs::read_to_string(g).unwrap();
+                    let bad = r#""saved":{"ipv4/conf/../ip_forward":"7","#;
+                    std::fs::write(g, t.replacen(r#""saved":{"#, bad, 1)).unwrap()
+                },
+                keep: false,
+                after: (Some("0"), "0"),
+                restored: true,
             },
             // 没有记录（服务还原过了）：删规则
             Case {

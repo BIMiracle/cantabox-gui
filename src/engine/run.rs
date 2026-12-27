@@ -595,8 +595,16 @@ impl Engine {
             }
         };
         off();
+        let upgrading = self.chores().upgrading;
         let mut g = self.g();
         off(); // 刚才没关成的再试一次
+        // 应用内升级：旁路由的内核和阻断规则留给新版接管。停内核（给服务发 `Stop`）会撤规则、还原转发，
+        // 本来就开着转发的机器上，新版起来之前设备就直连了
+        if upgrading && g.side.is_some() && g.kernel.as_ref().is_some_and(|k| k.in_service()) {
+            self.persist_run(&g);
+            self.quitting.store(false, Relaxed);
+            return;
+        }
         let owns = g.kernel.is_some() || g.relay.is_some() || self.sysproxy_port().is_some();
         Self::stop_kernels(&mut g);
         g.params = None;

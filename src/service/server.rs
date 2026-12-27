@@ -322,7 +322,7 @@ impl Server {
         secret: &str,
         gateway: Option<&str>,
     ) -> Result<(u32, Option<String>), String> {
-        // 服务要退出了不再起内核：退出时先停内核再还原旁路由，之后起的没人停
+        // 服务要退出了不再起内核：退出时停掉在跑的那个（旁路由的阻断规则留着），之后起的没人停
         Self::not_closing(&self.gateway.lock().unwrap_or_else(PoisonError::into_inner))?;
         let f = flavor_of(flavor)?;
         check_control(port, secret)?;
