@@ -55,11 +55,12 @@ fn same_json(new: &str, path: &Path) -> bool {
 
 impl Engine {
     /// 在跑的 mihomo 听的端口与设置一致。不一致也只能停旧起新：热重载时端口绑不上它照样回成功，
-    /// 起之前才查得准（主设计 §4）；关掉局域网时，已经连进来的设备也要断
-    fn same_entries(&self, s: &Settings) -> bool {
+    /// 起之前才查得准（主设计 §4）；关掉局域网时，已经连进来的设备也要断。
+    /// `body` 是要用上的订阅内容：哪几条隧道写得进去看它里面有没有那个出口
+    fn same_entries(&self, s: &Settings, body: &str) -> bool {
         let entries = |config: &str| config::entries(Flavor::Mihomo, config);
         let good = std::fs::read_to_string(self.store.mihomo_dir().join("good.yaml"));
-        let want = config::build("{}", s, &RunParams::default());
+        let want = config::build(body, s, &RunParams::default());
         want.is_ok_and(|w| entries(&w) == entries(&good.unwrap_or_default()))
     }
 
@@ -140,7 +141,7 @@ impl Engine {
         let sdir = self.store.singbox_dir();
         let alive = Self::running(g) && Self::main_is(g, Flavor::Mihomo);
         let side = self.side_want(g.side.as_ref(), &s)?;
-        let running = alive && self.placed(g, &s) && self.same_entries(&s);
+        let running = alive && self.placed(g, &s) && self.same_entries(&s, &body);
         if !alive && let Some(mut r) = g.relay.take() {
             // mihomo 没在跑，旧中转没有用处；留着会在新配置起不来时成为孤儿（run.json 只记一个）。
             // 只是位置或端口不对时旧 mihomo 还活着：中转先留着，新配置在动手之前就失败的话

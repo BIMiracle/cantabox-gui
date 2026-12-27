@@ -4,7 +4,8 @@ pub(crate) mod webdav;
 use crate::hotkey;
 use crate::store::{
     AUTO_TESTS, BACKUP_EVERY, LANGS, NODE_SORTS, OLD_SCRIPT, Settings, Store, SubMeta, THEMES,
-    check_bypass, check_ports, check_sites, is_script_id, valid_test_url, write_private,
+    check_bypass, check_ports, check_sites, check_tunnels, is_script_id, valid_test_url,
+    write_private,
 };
 use crate::update::sha256;
 use serde::{Deserialize, Serialize};
@@ -291,6 +292,7 @@ pub fn check(bytes: &[u8]) -> Result<Backup, String> {
             && hotkey::parse(keys).is_ok_and(|k| combos.insert(k.id()))
     });
     if check_ports(s.ports()).is_err()
+        || check_tunnels(&s.tunnels, s.ports()).is_err()
         || !["rule", "global", "direct"].contains(&s.mode.as_str())
         || !THEMES.contains(&s.theme.as_str())
         || !LANGS.contains(&s.lang.as_str())
@@ -827,6 +829,13 @@ mod tests {
             ("绕过名单", with("/settings/proxy_bypass", json!(["a;b"]))),
             ("模式", with("/settings/mode", json!("x"))),
             ("主题", with("/settings/theme", json!("blue"))),
+            (
+                "隧道端口",
+                with(
+                    "/settings/tunnels",
+                    json!([{"network": "tcp", "port": 80, "target": "a.com:1"}]),
+                ),
+            ),
             ("语言", with("/settings/lang", json!("fr"))),
             ("排序", with("/settings/node_sort", json!("x"))),
             ("自动测速", with("/settings/auto_test_min", json!(1))),

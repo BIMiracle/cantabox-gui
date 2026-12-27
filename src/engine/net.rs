@@ -2,7 +2,7 @@
 use super::{Engine, Inner};
 use crate::config;
 use crate::kernel::{self, Flavor};
-use crate::store::{PortKind, check_bypass, check_ports};
+use crate::store::{PortKind, check_bypass, check_ports, check_tunnels};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,7 @@ impl Engine {
             return Ok(());
         }
         check_ports(ports)?;
+        check_tunnels(&s.tunnels, ports)?;
         // 按 mihomo 的要求查：sing-box 不要 UDP，但订阅类型随时会换
         let udp = kind != PortKind::Http;
         if port != 0
@@ -292,6 +293,28 @@ mod tests {
         t.eng.set_port(PortKind::Http, 0).unwrap();
         assert!(!listening(st.http_port) && crate::kernel::wait_port(st.socks_port));
         assert_eq!(t.calls.lock().unwrap().len(), calls);
+    }
+
+    /// 隧道的出口是订阅里的组：端口没变就照旧热重载，不能因为带了隧道每次都重启内核
+    #[test]
+    fn a_tunnel_through_a_group_does_not_force_restarts() {
+        let Some(t) = t() else { return };
+        let port = crate::kernel::free_port();
+        let mut s = t.store.load_settings();
+        s.tunnels = vec![crate::store::Tunnel {
+            network: "tcp".into(),
+            port,
+            target: "127.0.0.1:1".into(),
+            proxy: "PICK".into(),
+        }];
+        t.store.save_settings(&s).unwrap();
+        let body = "proxies: []\nproxy-groups: [{name: PICK, type: select, proxies: [DIRECT]}]\nrules: ['MATCH,PICK']\n";
+        let (url, _) = serve(body);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        assert!(crate::kernel::wait_port(port), "隧道没在听");
+        let before = main_pid(&t.eng);
+        t.eng.apply().unwrap();
+        assert_eq!(main_pid(&t.eng), before);
     }
 
     /// 开关局域网要停旧起新：热重载时端口绑不上 mihomo 也回成功，关掉后已经连进来的设备也不会断。

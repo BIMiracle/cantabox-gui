@@ -78,8 +78,10 @@ pub struct Settings {
     pub tray_speed: bool,
     /// 每隔几小时存一份备份（7e 设计 §5.1），0 = 关，取值见 `BACKUP_EVERY`
     pub backup_every_h: u32,
-    /// 每天查一次有没有新版本。关着时应用不主动联网
+    /// 后台每天查一次有没有新版本（打开窗口时不管它，总会查一次应用自己）
     pub auto_check: bool,
+    /// 流量隧道（`check_tunnels`）
+    pub tunnels: Vec<Tunnel>,
 }
 
 impl Settings {
@@ -91,6 +93,86 @@ impl Settings {
     pub fn set_ports(&mut self, ports: [u16; 3]) {
         [self.mixed_port, self.http_port, self.socks_port] = ports;
     }
+}
+
+/// 流量隧道：本机的一个端口原样转到目标（mihomo 的 `tunnels`）。只听 127.0.0.1：它没有认证
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Tunnel {
+    /// 见 `TUNNEL_NETWORKS`
+    pub network: String,
+    pub port: u16,
+    /// `主机:端口`
+    pub target: String,
+    /// 出口：节点、策略组或 `DIRECT`；空 = 按规则走
+    #[serde(default)]
+    pub proxy: String,
+}
+
+pub const TUNNEL_NETWORKS: [&str; 3] = ["tcp", "udp", "tcp/udp"];
+pub const MAX_TUNNELS: usize = 32;
+
+/// `主机:端口`，IPv6 要带方括号。和隧道一起交给内核，备份里的又是外来内容：只认主机名用得着的字符
+fn is_target(target: &str) -> bool {
+    let Some((host, port)) = target.rsplit_once(':') else {
+        return false;
+    };
+    let port_ok =
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse().is_ok_and(|p: u16| p > 0);
+    let host_ok = match host.strip_prefix('[') {
+        Some(v6) => v6
+            .strip_suffix(']')
+            .is_some_and(|v6| v6.parse::<std::net::Ipv6Addr>().is_ok()),
+        None => {
+            let ok = |c: char| c.is_alphanumeric() || "-._".contains(c);
+            !host.is_empty() && host.len() <= 253 && host.chars().all(ok)
+        }
+    };
+    port_ok && host_ok
+}
+
+/// 隧道清单的规则，增删、改入口端口、恢复备份都走它
+pub fn check_tunnels(tunnels: &[Tunnel], ports: [u16; 3]) -> Result<(), String> {
+    if tunnels.len() > MAX_TUNNELS {
+        return Err(trf!(
+            "流量隧道最多 {MAX_TUNNELS} 条",
+            "At most {MAX_TUNNELS} tunnels"
+        ));
+    }
+    let mut used = std::collections::HashSet::new();
+    for t in tunnels {
+        let port = t.port;
+        if !TUNNEL_NETWORKS.contains(&t.network.as_str()) {
+            return Err(tr!(
+                "协议只能是 TCP、UDP 或两者",
+                "The protocol must be TCP, UDP or both"
+            )
+            .into());
+        }
+        if port < 1024 {
+            return Err(tr!(
+                "端口要在 1024–65535 之间",
+                "The port must be between 1024 and 65535"
+            )
+            .into());
+        }
+        if ports.contains(&port) || !used.insert(port) {
+            return Err(trf!(
+                "端口 {port} 已经用在别处",
+                "Port {port} is already used elsewhere"
+            ));
+        }
+        if !is_target(&t.target) {
+            return Err(tr!(
+                "目标要写成“主机:端口”，IPv6 地址加方括号",
+                "Write the target as host:port, with brackets around an IPv6 address"
+            )
+            .into());
+        }
+        if t.proxy.len() > 256 || t.proxy.chars().any(char::is_control) {
+            return Err(tr!("出口名称不对", "Invalid outbound name").into());
+        }
+    }
+    Ok(())
 }
 
 /// 本机的三个入口。数值是 `Settings::ports` 里的下标
@@ -182,6 +264,7 @@ impl Default for Settings {
             tray_speed: false,
             backup_every_h: 0,
             auto_check: false,
+            tunnels: Vec::new(),
         }
     }
 }
@@ -730,6 +813,61 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::new(d.path().to_path_buf()).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn tunnel_cases() {
+        let t = |network: &str, port: u16, target: &str| Tunnel {
+            network: network.into(),
+            port,
+            target: target.into(),
+            proxy: String::new(),
+        };
+        let check = |list: &[Tunnel]| check_tunnels(list, [9527, 7891, 0]);
+        for ok in [
+            t("tcp", 1024, "example.com:443"),
+            t("udp", 65535, "8.8.8.8:53"),
+            t("tcp/udp", 6000, "[2001:db8::1]:1"),
+            t("tcp", 6000, "my_host.lan:65535"),
+        ] {
+            assert_eq!(check(&[ok.clone()]), Ok(()), "{ok:?}");
+        }
+        for bad in [
+            t("sctp", 6000, "a.com:1"),
+            t("", 6000, "a.com:1"),
+            t("tcp", 1023, "a.com:1"),
+            t("tcp", 0, "a.com:1"),
+            // 和入口端口撞了
+            t("tcp", 9527, "a.com:1"),
+            t("udp", 7891, "a.com:1"),
+            t("tcp", 6000, "a.com"),
+            t("tcp", 6000, ":1"),
+            t("tcp", 6000, "a.com:0"),
+            t("tcp", 6000, "a.com:65536"),
+            t("tcp", 6000, "a.com:+1"),
+            t("tcp", 6000, "a b:1"),
+            t("tcp", 6000, "a,b:1"),
+            t("tcp", 6000, "2001:db8::1:1"),
+            t("tcp", 6000, "[]:1"),
+        ] {
+            assert!(check(&[bad.clone()]).is_err(), "{bad:?}");
+        }
+        let proxy = |p: &str| Tunnel {
+            proxy: p.into(),
+            ..t("tcp", 6000, "a.com:1")
+        };
+        assert_eq!(check(&[proxy("🇭🇰 香港, 01")]), Ok(()));
+        assert!(check(&[proxy("a\nb")]).is_err());
+        assert!(check(&[proxy(&"a".repeat(257))]).is_err());
+        let many = |n: u16| {
+            (0..n)
+                .map(|i| t("tcp", 6000 + i, "a.com:1"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(check(&many(32)), Ok(()));
+        assert!(check(&many(33)).is_err());
+        let twice = [t("tcp", 6000, "a.com:1"), t("udp", 6000, "b.com:2")];
+        assert!(check(&twice).is_err(), "同一个端口只能用一次");
     }
 
     fn sub(id: &str) -> SubMeta {

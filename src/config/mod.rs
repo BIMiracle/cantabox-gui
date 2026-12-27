@@ -6,7 +6,7 @@ pub(crate) mod relay;
 pub(crate) mod script;
 
 use crate::kernel::Flavor;
-use crate::store::{RuleOff, Settings};
+use crate::store::{RuleOff, Settings, Tunnel};
 use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
@@ -320,12 +320,24 @@ pub(crate) fn entries(f: Flavor, config: &str) -> Vec<Entry> {
         Flavor::Mihomo => {
             let v: Value = serde_yaml_ng::from_str(config).unwrap_or_default();
             let lan = v.get("allow-lan") == Some(&true.into());
+            // ponytail: 只收 UDP 的隧道也查 TCP 占用；有人撞上再给 `Entry` 加一个 tcp 字段
+            let tunnels = v.get("tunnels").and_then(Value::as_sequence);
+            let tunnels = tunnels.into_iter().flatten().filter_map(|t| {
+                let (_, at) = t.get("address")?.as_str()?.rsplit_once(':')?;
+                let network = t.get("network")?.as_sequence()?;
+                Some(Entry {
+                    port: at.parse().ok()?,
+                    udp: network.contains(&"udp".into()),
+                    lan: false,
+                })
+            });
             [("mixed-port", true), ("port", false), ("socks-port", true)]
                 .into_iter()
                 .filter_map(|(k, udp)| {
                     let port = port(v.get(k)?.as_u64())?;
                     Some(Entry { port, udp, lan })
                 })
+                .chain(tunnels)
                 .collect()
         }
         Flavor::SingBox => {
@@ -1027,6 +1039,36 @@ fn reject_leftover(m: &mut Mapping) {
     }
 }
 
+/// 写入设置里的流量隧道。出口不在这份配置里的整条不写：内核见了不认识的名字，整份配置自检失败（实测 1.19.35）；
+/// 改成不带出口又会照规则走，可能直连
+fn set_tunnels(m: &mut Mapping, tunnels: &[Tunnel]) {
+    let names: HashSet<&str> = ["proxies", "proxy-groups"]
+        .iter()
+        .filter_map(|k| m.get(*k)?.as_sequence())
+        .flatten()
+        .filter_map(|p| p.get("name")?.as_str())
+        .collect();
+    let known = |p: &str| p.is_empty() || p == "DIRECT" || names.contains(p);
+    let list: Vec<Value> = tunnels
+        .iter()
+        .filter(|t| known(&t.proxy))
+        .map(|t| {
+            let mut out = Mapping::new();
+            let network: Vec<Value> = t.network.split('/').map(Value::from).collect();
+            out.insert("network".into(), network.into());
+            out.insert("address".into(), format!("{LOOPBACK}:{}", t.port).into());
+            out.insert("target".into(), t.target.clone().into());
+            if !t.proxy.is_empty() {
+                out.insert("proxy".into(), t.proxy.clone().into());
+            }
+            out.into()
+        })
+        .collect();
+    if !list.is_empty() {
+        m.insert("tunnels".into(), list.into());
+    }
+}
+
 /// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
 fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), String> {
     for k in STRIPPED {
@@ -1054,6 +1096,10 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
     );
     set("secret", r.secret.clone().into());
     set("mode", s.mode.clone().into());
+    set_tunnels(m, &s.tunnels);
+    let mut set = |k: &str, val: Value| {
+        m.insert(k.into(), val);
+    };
     // 不沿用订阅的：日志文件不轮转，`info` 每个连接记一行，常驻几周能涨到几百 MB。
     // 日志页读控制接口的 `/logs`，不受它影响（实测）
     set("log-level", "warning".into());
@@ -1159,7 +1205,7 @@ mod tests {
             assert_eq!(without(none.into(), &off).unwrap(), none);
         }
     }
-    use crate::store::Settings;
+    use crate::store::{Settings, Tunnel};
     use serde_yaml_ng::Value;
 
     fn params() -> RunParams {
@@ -1577,6 +1623,56 @@ mod tests {
                 assert_eq!(entries(f, junk), [], "{junk}");
             }
         }
+    }
+
+    /// 流量隧道只看设置：订阅自带的不算，只听本机，出口不在这份配置里的整条不写
+    #[test]
+    fn tunnels_come_from_the_settings_only() {
+        let body = "proxies: [{name: '甲, 乙', type: direct}]\nproxy-groups: [{name: PICK, type: select, proxies: [DIRECT]}]\ntunnels: ['tcp,0.0.0.0:7001,1.1.1.1:53,DIRECT']\nrules: ['MATCH,PICK']\n";
+        let t = |port, network: &str, proxy: &str| Tunnel {
+            network: network.into(),
+            port,
+            target: "example.com:443".into(),
+            proxy: proxy.into(),
+        };
+        let s = Settings {
+            tunnels: vec![
+                t(7001, "tcp", ""),
+                t(7002, "tcp/udp", "PICK"),
+                t(7003, "udp", "甲, 乙"),
+                t(7004, "tcp", "DIRECT"),
+                t(7005, "tcp", "没有的"),
+            ],
+            ..Default::default()
+        };
+        let built = build(body, &s, &params()).unwrap();
+        let v: Value = serde_yaml_ng::from_str(&built).unwrap();
+        let want: Value = serde_yaml_ng::from_str(
+            "[{network: [tcp], address: '127.0.0.1:7001', target: 'example.com:443'},
+              {network: [tcp, udp], address: '127.0.0.1:7002', target: 'example.com:443', proxy: PICK},
+              {network: [udp], address: '127.0.0.1:7003', target: 'example.com:443', proxy: '甲, 乙'},
+              {network: [tcp], address: '127.0.0.1:7004', target: 'example.com:443', proxy: DIRECT}]",
+        )
+        .unwrap();
+        assert_eq!(v["tunnels"], want);
+        // 起内核前这些端口也要查占用
+        let ports: Vec<_> = entries(Flavor::Mihomo, &built)
+            .iter()
+            .map(|e| (e.port, e.udp, e.lan))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                (9527, true, false),
+                (7001, false, false),
+                (7002, true, false),
+                (7003, true, false),
+                (7004, false, false),
+            ]
+        );
+        let none = build(body, &Settings::default(), &params()).unwrap();
+        let v: Value = serde_yaml_ng::from_str(&none).unwrap();
+        assert!(v.get("tunnels").is_none(), "{none}");
     }
 
     /// sing-box 要求 tag 唯一；和端点同名的入站还会被“拒绝端点入向”那条规则整个挡掉
