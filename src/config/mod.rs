@@ -1039,6 +1039,22 @@ fn reject_leftover(m: &mut Mapping) {
     }
 }
 
+/// 策略组和节点的名字，组在前。节点集里的节点不在其中：隧道也指不到它们
+fn names(m: &Mapping) -> impl Iterator<Item = &str> {
+    ["proxy-groups", "proxies"]
+        .iter()
+        .filter_map(|k| m.get(*k)?.as_sequence())
+        .flatten()
+        .filter_map(|p| p.get("name")?.as_str())
+}
+
+/// 已经生成好的 mihomo 配置里可以当隧道出口的名字
+pub(crate) fn outbounds(config: &str) -> Vec<String> {
+    let v: Result<Mapping, _> = serde_yaml_ng::from_str(config);
+    v.map(|m| names(&m).map(String::from).collect())
+        .unwrap_or_default()
+}
+
 /// 一条隧道交给内核的样子。服务那边 `harden` 也照它拼
 pub(crate) fn tunnel_value(t: &Tunnel) -> Value {
     let mut out = Mapping::new();
@@ -1055,12 +1071,7 @@ pub(crate) fn tunnel_value(t: &Tunnel) -> Value {
 /// 写入设置里的流量隧道。出口不在这份配置里的整条不写：内核见了不认识的名字，整份配置自检失败（实测 1.19.35）；
 /// 改成不带出口又会照规则走，可能直连
 fn set_tunnels(m: &mut Mapping, tunnels: &[Tunnel]) {
-    let names: HashSet<&str> = ["proxies", "proxy-groups"]
-        .iter()
-        .filter_map(|k| m.get(*k)?.as_sequence())
-        .flatten()
-        .filter_map(|p| p.get("name")?.as_str())
-        .collect();
+    let names: HashSet<&str> = names(m).collect();
     let known = |p: &str| p.is_empty() || p == "DIRECT" || names.contains(p);
     let list: Vec<Value> = tunnels
         .iter()

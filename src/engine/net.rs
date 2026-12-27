@@ -1,8 +1,8 @@
 //! 入口端口、局域网、系统代理，以及后两样的看护。
-use super::{Engine, Inner};
+use super::{Engine, Inner, TunnelsView};
 use crate::config;
 use crate::kernel::{self, Flavor};
-use crate::store::{PortKind, check_bypass, check_ports, check_tunnels};
+use crate::store::{PortKind, Settings, Tunnel, check_bypass, check_ports, check_tunnels};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -80,6 +80,65 @@ impl Engine {
             let _ = self.resync_proxy(&mut g);
         }
         Ok(())
+    }
+
+    /// 设置页“流量隧道”要的东西。名单从正在用的那份配置里取，和写不写得进去是同一个判断
+    pub fn tunnels(&self) -> TunnelsView {
+        let _g = self.g();
+        let s = self.store.load_settings();
+        let sub = s.active.as_deref().and_then(|id| self.find_sub(id));
+        let singbox = sub.as_ref().is_some_and(|m| m.kind == "singbox");
+        let good = sub
+            .filter(|_| !singbox)
+            .and_then(|_| std::fs::read_to_string(self.store.mihomo_dir().join("good.yaml")).ok());
+        let outbounds = good.as_deref().map(config::outbounds).unwrap_or_default();
+        let known = |p: &str| p.is_empty() || p == "DIRECT" || outbounds.iter().any(|n| n == p);
+        let off = s
+            .tunnels
+            .iter()
+            .filter(|t| good.is_some() && !known(&t.proxy))
+            .map(|t| t.port)
+            .collect();
+        TunnelsView {
+            list: s.tunnels,
+            off,
+            outbounds,
+            singbox,
+        }
+    }
+
+    /// 加一条流量隧道。先查占用再动内核；听的端口变了只能停旧起新（`same_entries`），应用失败清单改回
+    pub fn add_tunnel(&self, tunnel: Tunnel) -> Result<(), String> {
+        let mut g = self.g();
+        let mut s = self.store.load_settings();
+        let prev = s.tunnels.clone();
+        s.tunnels.push(tunnel.clone());
+        check_tunnels(&s.tunnels, s.ports())?;
+        let udp = tunnel.network != "tcp";
+        if let Some(proto) = kernel::port_taken(tunnel.port, udp, false) {
+            let busy = kernel::busy_error(tunnel.port, proto);
+            return Err(trf!(
+                "{busy}。换一个端口，或先退出占用它的程序",
+                "{busy}. Pick another port, or quit that program first"
+            ));
+        }
+        self.save_tunnels(&mut g, &s, prev)
+    }
+
+    pub fn remove_tunnel(&self, port: u16) -> Result<(), String> {
+        let mut g = self.g();
+        let mut s = self.store.load_settings();
+        let prev = s.tunnels.clone();
+        s.tunnels.retain(|t| t.port != port);
+        self.save_tunnels(&mut g, &s, prev)
+    }
+
+    fn save_tunnels(&self, g: &mut Inner, s: &Settings, prev: Vec<Tunnel>) -> Result<(), String> {
+        self.store.save_settings(s).map_err(|e| e.to_string())?;
+        if s.active.is_none() {
+            return Ok(());
+        }
+        self.apply_or_revert(g, |s| s.tunnels = prev)
     }
 
     /// 局域网里的设备能不能用这几个端口（7b 设计 §2.2）。端口在别的地址上被占着的话，停掉自己的内核才查得出来，
@@ -315,6 +374,50 @@ mod tests {
         let before = main_pid(&t.eng);
         t.eng.apply().unwrap();
         assert_eq!(main_pid(&t.eng), before);
+    }
+
+    /// 增删隧道：端口被占、清单不合规、应用失败都不动清单；加上后真的在听，删掉就不听了
+    #[test]
+    fn tunnels_are_added_and_removed() {
+        let Some(t) = t() else { return };
+        let tunnel = |port, proxy: &str| crate::store::Tunnel {
+            network: "tcp".into(),
+            port,
+            target: "127.0.0.1:1".into(),
+            proxy: proxy.into(),
+        };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = taken.local_addr().unwrap().port();
+        assert!(t.eng.add_tunnel(tunnel(busy, "")).is_err());
+        let mixed = t.eng.status().mixed_port;
+        assert!(t.eng.add_tunnel(tunnel(mixed, "")).is_err());
+        assert_eq!(t.eng.tunnels().list, []);
+
+        let (on, off) = (free_port(), free_port());
+        t.eng.add_tunnel(tunnel(on, "PROXY")).unwrap();
+        assert!(crate::kernel::wait_port(on));
+        // 订阅里没有的出口：记下，但这一条不写进配置
+        t.eng.add_tunnel(tunnel(off, "没有的")).unwrap();
+        let v = t.eng.tunnels();
+        assert_eq!(v.list, [tunnel(on, "PROXY"), tunnel(off, "没有的")]);
+        assert_eq!(v.off, [off]);
+        assert_eq!(v.outbounds, ["PROXY", "a", "b"]);
+        assert!(!v.singbox);
+        assert!(!listening(off));
+
+        // 应用失败：清单回原样
+        let m = t.store.list_subs().remove(0);
+        t.store.save_sub(&m, Some(NAIVE)).unwrap();
+        assert!(t.eng.remove_tunnel(on).is_err());
+        assert_eq!(t.eng.tunnels().list.len(), 2);
+        t.store.save_sub(&m, Some(GOOD)).unwrap();
+
+        t.eng.remove_tunnel(on).unwrap();
+        assert_eq!(t.eng.tunnels().list, [tunnel(off, "没有的")]);
+        assert!(!listening(on));
     }
 
     /// 开关局域网要停旧起新：热重载时端口绑不上 mihomo 也回成功，关掉后已经连进来的设备也不会断。

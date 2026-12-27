@@ -1163,3 +1163,51 @@ msgstr "Follows the current mode and rules"
 
 msgid "会消耗代理流量：每个方向测 10 秒，最多 200 MB"
 msgstr "Uses proxy traffic: 10 seconds each way, at most 200 MB"
+
+msgid "流量隧道"
+msgstr "Tunnels"
+
+msgid "本机（127.0.0.1）的端口原样转到目标地址，只有这台电脑连得上。增删会重启内核，现有连接会断开"
+msgstr "A port on 127.0.0.1 is forwarded to the target as it is; only this computer can reach it. Adding or deleting one restarts the core and drops current connections"
+
+msgid "当前订阅是 sing-box 类型，隧道不起作用"
+msgstr "The active subscription is a sing-box one; tunnels have no effect"
+
+msgid "协议"
+msgstr "Protocol"
+
+msgid "本机端口"
+msgstr "Local port"
+
+msgid "例如 6000"
+msgstr "e.g. 6000"
+
+msgid "目标地址"
+msgstr "Target"
+
+msgid "例如 example.com:443"
+msgstr "e.g. example.com:443"
+
+msgid "出口"
+msgstr "Outbound"
+
+msgid "添加隧道"
+msgstr "Add tunnel"
+
+msgid "当前订阅里没有这个出口，这条没生效"
+msgstr "The active subscription has no such outbound; this tunnel is off"
+
+msgid "删除隧道 {}"
+msgstr "Delete tunnel {}"
+
+msgid "取消删除隧道"
+msgstr "Keep the tunnel"
+
+msgid "把本机的一个端口原样转到指定的地址"
+msgstr "Forward a local port to a fixed address"
+
+msgid "管理"
+msgstr "Manage"
+
+msgid "管理流量隧道"
+msgstr "Manage tunnels"

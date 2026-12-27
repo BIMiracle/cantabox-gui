@@ -19,6 +19,7 @@ mod subs;
 mod testpage;
 // 托盘的网速复用 `parse`、`speed`
 pub(crate) mod traffic;
+mod tunnels;
 mod updates;
 
 use crate::engine::Status;
@@ -326,6 +327,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     let relay = st.relay.clone().map(|(port, secret)| Api { port, secret });
     live::status(w, api_of(&st), relay);
     live::applied(w, st.applied);
+    b.set_applied(i32::try_from(st.applied).unwrap_or(i32::MAX));
 }
 
 /// 要装服务时，绿色版先问一句
@@ -674,6 +676,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     backups::wire(&w, &link);
     subs::wire(&w, &link);
     testpage::wire(&w, &link);
+    tunnels::wire(&w, &link);
     exitip::wire(&w);
     reload(&wk, &link, |_| ());
     updates::check_app(&wk, &link);

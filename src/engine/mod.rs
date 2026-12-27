@@ -43,7 +43,7 @@ use updates::Releases;
 pub use custom::ScriptInfo;
 pub use host::{ProxyCtl, ServiceCfg};
 pub use rules::{NewRule, RuleBook};
-pub use status::{ConfigView, KernelInfo, Status};
+pub use status::{ConfigView, KernelInfo, Status, TunnelsView};
 pub use subs::{Added, PendingImport, SubEdit};
 pub use updates::{APP, Download, GEO, UpdateCheck};
 

@@ -107,6 +107,14 @@ export struct RuleRow {
 }
 
 /// “从网页导入”里的一行。`ours` = 这一行管的链接都由我们打开
+export struct TunnelRow {
+    port: int,
+    title: string,
+    note: string,
+    /// 出口不在当前订阅里
+    off: bool,
+}
+
 export struct LinkRow {
     scheme: string,
     ours: bool,
@@ -540,6 +548,23 @@ export global Bridge {
     in property <int> http-port;
     in property <int> socks-port;
     callback set-port(int, string);
+
+    // 设置 → 流量隧道
+    in property <[TunnelRow]> tunnels;
+    in property <[string]> tunnel-outbounds;
+    in property <bool> tunnels-singbox;
+    /// 配置换过几次（`Status.applied`）：停在子页里时订阅被托盘换了，靠它重取
+    in property <int> applied;
+    /// 添加表单：协议 0 TCP、1 UDP、2 两者；出口是 `tunnel-outbounds` 里的第几个，0 = 按规则走
+    in-out property <int> tunnel-network;
+    in-out property <string> tunnel-port;
+    in-out property <string> tunnel-target;
+    in-out property <int> tunnel-outbound;
+    in-out property <string> tunnel-error;
+    in property <bool> tunnel-busy;
+    callback open-tunnels();
+    callback add-tunnel();
+    callback remove-tunnel(int);
     /// 局域网里的设备也能用这几个端口；`lan-address` 说它们该填什么，没开是空；
     /// `lan-copy` 是点“复制”拿到的地址，没连上局域网也是空
     in property <bool> allow-lan;

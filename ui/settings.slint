@@ -5,7 +5,7 @@ import { Bridge, BackupRow } from "bridge.slint";
 
 /// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野。
 /// 有行内确认的，确认时让它 `armed`，`escaped` 里做“取消”做的事
-component SettingRow inherits Escape {
+export component SettingRow inherits Escape {
     armed: false;
     in property <string> title;
     in property <string> note;
@@ -297,6 +297,9 @@ export component SettingsPage inherits VerticalLayout {
     /// 从最终配置返回：焦点放回“查看”，用过即清
     in-out property <bool> from-config;
     callback open-config();
+    /// 从流量隧道返回：焦点放回“管理”
+    in-out property <bool> from-tunnels;
+    callback open-tunnels();
     /// 正在等卸载确认
     property <bool> confirming;
     /// 取消确认后焦点放回“卸载服务”
@@ -564,6 +567,23 @@ export component SettingsPage inherits VerticalLayout {
                                             if (!Bridge.lan-busy) { lan-row.kept = lan-row.height; }
                                             Bridge.set-allow-lan(on);
                                         }
+                                    }
+                                }
+                            }
+                            Divider { }
+                            tunnel-row := SettingRow {
+                                title: @tr("流量隧道");
+                                note: @tr("把本机的一个端口原样转到指定的地址");
+                                reveal(y, h) => { root.show(y, h); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    AppButton {
+                                        height: 32px;
+                                        text: @tr("管理");
+                                        label: @tr("管理流量隧道");
+                                        init => { if (root.from-tunnels) { root.from-tunnels = false; self.focus(); } }
+                                        changed focused => { if (self.focused) { tunnel-row.show-self(); } }
+                                        clicked => { root.open-tunnels(); }
                                     }
                                 }
                             }

@@ -313,6 +313,7 @@ export component Select inherits Rectangle {
     in property <string> label;
     in property <[string]> model <=> box.model;
     in-out property <string> current-value <=> box.current-value;
+    in-out property <int> current-index <=> box.current-index;
     out property <bool> focused: box.has-focus;
     height: 32px;
     forward-focus: box;

@@ -4,10 +4,10 @@ use crate::backup::File;
 use crate::backup::webdav;
 use crate::engine::{
     Added, ConfigView, Download, Engine, KernelInfo, NewRule, RuleBook, Status, SubEdit,
-    UpdateCheck,
+    TunnelsView, UpdateCheck,
 };
 use crate::service::serve_each;
-use crate::store::{PortKind, Secret, SubMeta};
+use crate::store::{PortKind, Secret, SubMeta, Tunnel};
 use crate::update::{AppCheck, Stop};
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
@@ -76,6 +76,10 @@ pub enum Req {
     /// 用现在的版本重装 TUN 服务，会弹系统授权框
     UpdateService,
     SetPort(PortKind, u16),
+    /// 流量隧道页要的东西，见 `Engine::tunnels`
+    Tunnels,
+    AddTunnel(Tunnel),
+    RemoveTunnel(u16),
     SetAllowLan(bool),
     SetProxyGuard(bool),
     SetProxyBypass(Vec<String>),
@@ -174,6 +178,7 @@ pub enum Resp {
     App(Result<AppCheck, String>),
     Backups(Vec<File>),
     Rules(RuleBook),
+    Tunnels(TunnelsView),
     /// 更新地理数据：换了没有，false = 已是最新
     Changed(bool),
     Progress(Option<Download>),
@@ -216,6 +221,7 @@ fn after(req: &Req) -> After {
         | Req::Backups
         | Req::RemoteBackups
         | Req::Rules
+        | Req::Tunnels
         | Req::Progress
         | Req::CancelDownload => After::Nothing,
         Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
@@ -312,6 +318,9 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::UninstallService => unit(e.uninstall_service()),
         Req::UpdateService => unit(e.update_service()),
         Req::SetPort(kind, p) => unit(e.set_port(kind, p)),
+        Req::Tunnels => Resp::Tunnels(e.tunnels()),
+        Req::AddTunnel(t) => unit(e.add_tunnel(t)),
+        Req::RemoveTunnel(port) => unit(e.remove_tunnel(port)),
         Req::SetAllowLan(on) => unit(e.set_allow_lan(on)),
         Req::SetProxyGuard(on) => unit(e.set_proxy_guard(on)),
         Req::SetProxyBypass(list) => unit(e.set_proxy_bypass(list)),

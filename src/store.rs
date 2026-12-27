@@ -830,7 +830,7 @@ mod tests {
             t("tcp/udp", 6000, "[2001:db8::1]:1"),
             t("tcp", 6000, "my_host.lan:65535"),
         ] {
-            assert_eq!(check(&[ok.clone()]), Ok(()), "{ok:?}");
+            assert_eq!(check(std::slice::from_ref(&ok)), Ok(()), "{ok:?}");
         }
         for bad in [
             t("sctp", 6000, "a.com:1"),
@@ -850,7 +850,7 @@ mod tests {
             t("tcp", 6000, "2001:db8::1:1"),
             t("tcp", 6000, "[]:1"),
         ] {
-            assert!(check(&[bad.clone()]).is_err(), "{bad:?}");
+            assert!(check(std::slice::from_ref(&bad)).is_err(), "{bad:?}");
         }
         let proxy = |p: &str| Tunnel {
             proxy: p.into(),
