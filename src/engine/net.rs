@@ -162,8 +162,12 @@ impl Engine {
         }
     }
 
-    pub(super) fn lan_addrs(&self) -> Vec<std::net::Ipv4Addr> {
+    pub(super) fn lan_devs(&self) -> Vec<(String, std::net::Ipv4Addr)> {
         self.lan.get().map_or(vec![], |f| f())
+    }
+
+    pub(super) fn lan_addrs(&self) -> Vec<std::net::Ipv4Addr> {
+        self.lan_devs().into_iter().map(|(_, ip)| ip).collect()
     }
 
     /// 换了网络，局域网地址跟着变，而 mihomo 是逐个地址监听的（见 `config::set_listen`）：热重载一遍，
@@ -178,7 +182,11 @@ impl Engine {
             return;
         }
         let good = std::fs::read_to_string(self.store.mihomo_dir().join("good.yaml"));
-        let now = self.lan_addrs().into_iter().collect();
+        // 旁路由只开在选定的网卡上，要按同一套筛法比，不然永远对不上
+        let dev = g.side.as_ref().map(|x| x.dev.as_str());
+        let now = self.lan_devs().into_iter();
+        let now = now.filter(|(n, _)| dev.is_none_or(|d| d == n));
+        let now = now.map(|(_, ip)| ip).collect();
         if config::lan_listens(&good.unwrap_or_default()) != now {
             let failed = self.apply_locked(&mut g).is_err();
             g.retry_lan_at = failed.then(|| Instant::now() + Duration::from_secs(60));
@@ -350,7 +358,10 @@ mod tests {
         let Some(t) = t() else { return };
         let now = Arc::new(Mutex::new(Vec::new()));
         let n = now.clone();
-        let read = move || n.lock().unwrap().clone();
+        let read = move || {
+            let now: Vec<std::net::Ipv4Addr> = n.lock().unwrap().clone();
+            now.into_iter().map(|ip| ("en0".into(), ip)).collect()
+        };
         assert!(t.eng.lan.set(Box::new(read)).is_ok());
         let ip = std::net::Ipv4Addr::new(127, 0, 0, 2);
         let bindable = TcpListener::bind((ip, 0)).is_ok();
@@ -483,6 +494,7 @@ mod tests {
                     starting: None,
                     singbox: false,
                     service: false,
+                    gateway: None,
                 })
                 .unwrap();
             t.eng.start().unwrap();

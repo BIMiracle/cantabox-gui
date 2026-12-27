@@ -45,31 +45,43 @@ impl Engine {
         })
     }
 
+    /// 要用服务之前：用不了就先装（旁路由也走这里）。授权框可能一直开着，所以在引擎锁外调
+    pub(super) fn ready_service(&self) -> Result<(), String> {
+        match service::state(&self.svc.socket) {
+            ServiceState::Ready => Ok(()),
+            ServiceState::OtherUser => Err(self.note_error(
+                tr!(
+                    "TUN 服务属于其他用户，不能使用，也不能重装",
+                    "The TUN service belongs to another user; it can be neither used nor reinstalled"
+                )
+                .into(),
+            )),
+            // 取消或失败原样返回，设置不变；错误记进状态头
+            _ => (self.svc.install)().map_err(|e| self.note_error(e)),
+        }
+    }
+
     /// 用户开关 TUN（3a 设计 §4.3、§4.5）。开时服务不可用就先装：授权框可能一直开着，所以在引擎锁外装。
     /// 之后“存设置 → 应用 → 失败改回设置并恢复”在同一把锁里（同 `activate`），
     /// status()/tick 看不到设置与内核位置不一致的中间态。关 TUN 用不着服务
     pub fn set_tun(&self, on: bool) -> Result<(), String> {
         let _t = self.toggle_guard()?;
         if on {
-            match service::state(&self.svc.socket) {
-                ServiceState::Ready => {}
-                ServiceState::OtherUser => {
-                    return Err(
-                        self.note_error(tr!("TUN 服务属于其他用户，不能使用，也不能重装", "The TUN service belongs to another user; it can be neither used nor reinstalled").into())
-                    );
-                }
-                // 取消或失败原样返回，设置不变；错误记进状态头
-                _ => (self.svc.install)().map_err(|e| self.note_error(e))?,
-            }
+            self.ready_service()?;
         }
         let mut g = self.g();
         let mut s = self.store.load_settings();
+        let was = self.side_on(&s);
         let prev = std::mem::replace(&mut s.tun, on);
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         if s.active.is_none() {
             // 有订阅时由 apply_locked 清；没有时也别让之前记下的错误（如取消授权）一直挂在状态头
             g.error = None;
+            self.release_side(&mut g);
             return Ok(());
+        }
+        if was && !on && !Self::running(&mut g) {
+            return self.turn_off_dead(&mut g);
         }
         // 开失败 → 非 TUN 的旧内核；关失败 → 旧的 TUN 配置
         self.apply_or_revert(&mut g, |s| s.tun = prev)

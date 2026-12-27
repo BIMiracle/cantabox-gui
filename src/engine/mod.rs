@@ -5,6 +5,7 @@ mod apply;
 mod backups;
 mod chores;
 mod custom;
+mod gateway;
 mod host;
 mod net;
 mod nodes;
@@ -22,11 +23,12 @@ use crate::config::RunParams;
 use crate::i18n::localize;
 use crate::kernel::{self, Fault, Flavor, Kernel};
 use crate::platform::sysproxy;
-use crate::store::{Settings, Store, SubMeta};
+use crate::store::{Settings, SideRun, Store, SubMeta};
 use crate::subscription::hide_urls;
 use crate::update::{Watch, upgrade};
 use chores::Chores;
 use custom::Custom;
+use gateway::SideDirs;
 use host::host;
 use rules::Undo;
 use std::collections::BTreeMap;
@@ -71,6 +73,10 @@ struct Inner {
     /// 上次应用时读到的覆写和脚本；`poll_custom` 发现不一样才重新应用
     custom_seen: Custom,
     params: Option<RunParams>,
+    /// 主内核是作为旁路由起的
+    side: Option<SideRun>,
+    /// 在跑的主内核要停旧起新（看护判定它不健康、又不能先停掉它，见 `Engine::make_way`）
+    restart: bool,
     /// 内核自己退出了，看护还没管过。谁先发现的不一定：画菜单、窗口取状态都会看
     crashed: bool,
     /// 刚说过内核意外退出，到这时候之前再退出、又起回来的不说
@@ -111,12 +117,14 @@ struct ChoreState {
 /// 定时杂事没做成，隔多久再试
 const CHORE_RETRY: Duration = Duration::from_secs(600);
 
-type LanAddrs = Box<dyn Fn() -> Vec<std::net::Ipv4Addr> + Send + Sync>;
+type LanDevs = Box<dyn Fn() -> Vec<(String, std::net::Ipv4Addr)> + Send + Sync>;
 
 pub struct Engine {
     releases: OnceLock<Releases>,
-    /// 本机现在的局域网地址。没设就是没有：测试漏了设，也不会真的对外监听
-    lan: OnceLock<LanAddrs>,
+    /// 本机现在的局域网网卡和地址。没设就是没有：测试漏了设，也不会真的对外监听
+    lan: OnceLock<LanDevs>,
+    /// 旁路由要读的目录。没设就是这个平台不能作为旁路由
+    side: OnceLock<SideDirs>,
     /// 应用是怎么装的，None = 不能自己升级。没设也是不能：测试漏了设，也不会真的去换
     kind: OnceLock<Option<upgrade::Kind>>,
     /// 测试里假的 WebDAV 在哪；正式代码只收 https，造不出明文的
@@ -164,7 +172,10 @@ impl Engine {
         let dev = crate::platform::dev_instance();
         let (proxy, svc) = host(&store, dev, ProxyCtl::system(&store));
         let e = Self::with(store, bin, singbox, proxy, svc);
-        let _ = e.lan.set(Box::new(crate::platform::lan_addrs));
+        let _ = e.lan.set(Box::new(crate::platform::lan_devs));
+        if let Some((proc_net, nics)) = crate::platform::router_dirs() {
+            let _ = e.side.set(SideDirs { proc_net, nics });
+        }
         let _ = e.kind.set(upgrade::Kind::current());
         e
     }
@@ -189,6 +200,8 @@ impl Engine {
             sub_override_error: None,
             custom_seen: Custom::default(),
             params: None,
+            side: None,
+            restart: false,
             crashed: false,
             quit_quiet_until: None,
             error: None,
@@ -210,6 +223,7 @@ impl Engine {
             releases: OnceLock::new(),
             kind: OnceLock::new(),
             lan: OnceLock::new(),
+            side: OnceLock::new(),
             #[cfg(test)]
             dav_base: OnceLock::new(),
             updating: Mutex::new(()),

@@ -112,7 +112,10 @@ impl Backup {
                 o.retain(|k, _| !keys.contains(&k.as_str()));
             }
         };
-        drop(&mut v["settings"], &["tun", "system_proxy", "allow_lan"]);
+        drop(
+            &mut v["settings"],
+            &["tun", "system_proxy", "allow_lan", "gateway", "gateway_dev"],
+        );
         for (sub, v) in self
             .subs
             .iter()
@@ -356,6 +359,8 @@ pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
             tun: local.tun,
             system_proxy: local.system_proxy,
             allow_lan: local.allow_lan,
+            gateway: local.gateway,
+            gateway_dev: local.gateway_dev,
             ..b.settings.clone()
         })
         .map_err(write_err)?;
@@ -448,6 +453,8 @@ mod tests {
             script: true,
             hotkeys: [("window".into(), "control+alt+KeyP".into())].into(),
             allow_lan: true,
+            gateway: true,
+            gateway_dev: "eth0".into(),
             http_port: 7002,
             tray_speed: true,
             proxy_bypass: vec!["*.corp.example".into()],
@@ -494,6 +501,7 @@ mod tests {
         assert_eq!(s.proxy_bypass, ["*.corp.example"]);
         // 改的是整台机器的保持本机现状；别人给的备份也不能替用户打开局域网访问
         assert!(!s.tun && !s.system_proxy && !s.allow_lan);
+        assert!(!s.gateway && s.gateway_dev.is_empty());
 
         // 备份里没有脚本：本机的删掉
         std::fs::remove_file(from.script_path()).unwrap();
@@ -693,6 +701,8 @@ mod tests {
             ("/settings/tun", json!(false), true),
             ("/settings/system_proxy", json!(false), true),
             ("/settings/allow_lan", json!(false), true),
+            ("/settings/gateway", json!(false), true),
+            ("/settings/gateway_dev", json!("wlan0"), true),
             // 从文件导入的没处重新拉
             ("/subs/2/body", json!("x"), false),
             ("/subs/3/body", json!("x"), false),

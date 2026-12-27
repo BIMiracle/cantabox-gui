@@ -678,6 +678,11 @@ pub fn lan_addrs() -> Vec<Ipv4Addr> {
     lan_devs().into_iter().map(|(_, ip)| ip).collect()
 }
 
+/// 旁路由要读的目录（`/proc/net`、`/sys/class/net`）。None = 这个平台不能作为旁路由
+pub fn router_dirs() -> Option<(PathBuf, PathBuf)> {
+    cfg!(target_os = "linux").then(|| ("/proc/net".into(), "/sys/class/net".into()))
+}
+
 /// 有局域网地址的网卡和它的地址（一块网卡可以有几个）。旁路由时服务只对选定那块网卡开入口
 #[cfg(unix)]
 pub fn lan_devs() -> Vec<(String, Ipv4Addr)> {

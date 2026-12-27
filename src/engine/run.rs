@@ -3,7 +3,7 @@ use super::nodes::aim_global;
 use super::{Engine, Inner, SB_GOOD};
 use crate::config::{self, RunParams};
 use crate::kernel::{Flavor, Kernel};
-use crate::service::{self, Req, Resp, ServiceState};
+use crate::service::{self, Req, Resp, ServiceState, gateway};
 use crate::store::{RunInfo, Settings, write_private};
 use std::path::Path;
 use std::sync::TryLockError;
@@ -89,9 +89,13 @@ fn placement_ok(f: Flavor, good: &Path, s: &Settings) -> bool {
 impl Engine {
     /// 换过内核文件后停掉内核、按上一份可用配置重起。原来有中转的，中转也得起来
     pub(super) fn restart_good(&self, g: &mut Inner, relay: bool) -> Result<(), String> {
-        Self::stop_kernels(g);
+        self.make_way(g, &self.store.load_settings());
+        // 旁路由的旧内核这时还在跑（留给服务换）：没换成不能算起来了
+        let kept = g.kernel.as_ref().map(Kernel::pid);
+        g.crashed = false;
         self.restore_good(g);
-        if Self::running(g) && (!relay || g.relay.is_some()) {
+        let new = Self::running(g) && g.kernel.as_ref().map(Kernel::pid) != kept;
+        if new && (!relay || g.relay.is_some()) {
             g.error = None;
             g.retry_apply_at = None;
             Ok(())
@@ -102,8 +106,10 @@ impl Engine {
 
     /// 在跑的主内核位置与设置一致（开 TUN = 在服务里）。不一致只能停旧起新：
     /// root 与非 root 不能热切换（3a 设计 §4.3）
-    pub(super) fn placed(g: &Inner, s: &Settings) -> bool {
+    pub(super) fn placed(&self, g: &Inner, s: &Settings) -> bool {
         g.kernel.as_ref().is_some_and(|k| k.in_service() == s.tun)
+            && !g.restart
+            && !self.side_moved(g, s)
     }
 
     /// 主内核放在哪由配置内容决定（3a 设计 §4.3）：要 TUN 就交给服务（root）起，否则自己起。
@@ -124,15 +130,39 @@ impl Engine {
         let content = std::fs::read_to_string(cfg)
             .map_err(|e| trf!("读取配置失败：{e}", "Cannot read the config: {e}"))?;
         if config::wants_tun(f, &content) {
-            Kernel::spawn_in_service(f, &self.svc.socket, &content, p)
+            let s = self.store.load_settings();
+            let side = self.side_want(g.side.as_ref(), &s)?;
+            let dev = side.as_ref().map(|x| x.dev.as_str());
+            let k = Kernel::spawn_in_service(f, &self.svc.socket, &content, p, dev).inspect_err(
+                |_| {
+                    // 服务换内核换到一半失败时旧的已经停了：丢掉句柄，不算它自己退出的
+                    if g.kernel.as_mut().is_some_and(|k| k.exited()) {
+                        g.kernel = None;
+                        g.crashed = false;
+                    }
+                },
+            )?;
+            g.restart = false;
+            // 排除清单的基准在内核起来之后再取一遍：服务是停旧内核之前算的，带着旧内核的 TUN。前后两次都有的
+            // 才算，起的这一会儿插上的网卡下次看护就看得出来
+            g.side = side.map(|mut x| {
+                if let Some(dirs) = self.side.get()
+                    && let Ok(after) = gateway::others_in(&dirs.nics, &x.dev)
+                {
+                    x.others.retain(|n| after.contains(n));
+                }
+                x
+            });
+            Ok(k)
         } else {
             let r = Kernel::spawn(f, bin, home, cfg, p, log, |r| {
                 g.starting = Some(r);
                 self.persist_run(g);
             });
             g.starting = None;
-            if r.is_err() {
-                self.persist_run(g); // 成功的由 `after_start` 落盘
+            match &r {
+                Ok(_) => (g.side, g.restart) = (None, false),
+                Err(_) => self.persist_run(g), // 成功的由 `after_start` 落盘
             }
             r
         }
@@ -183,6 +213,7 @@ impl Engine {
                 starting: g.starting.clone(),
                 singbox: k.flavor == Flavor::SingBox,
                 service: k.in_service(),
+                gateway: g.side.clone().filter(|_| k.in_service()),
             },
             _ if proxy.is_some() || g.relay_spare.is_some() || g.starting.is_some() => {
                 RunInfo {
@@ -198,6 +229,7 @@ impl Engine {
                     starting: g.starting.clone(),
                     singbox: false,
                     service: false,
+                    gateway: None,
                 }
             }
             _ => return self.store.clear_run(),
@@ -249,6 +281,7 @@ impl Engine {
             );
             g.error = Some(e.into());
         }
+        let wanted = s.active.is_some() && self.side_on(&s);
         if let Some(info) = self.store.load_run() {
             *self.sysproxy_port() = info
                 .proxy_applied
@@ -292,20 +325,26 @@ impl Engine {
                 // 位置与设置不符（托盘在开关 TUN 的半路被杀）同样整体重来：接管了就成了开着 TUN 跑非 TUN 内核
                 // （或反过来），之后的应用若失败也不会再纠正（3a 设计 §4.3 失败规则）
                 let misplaced = k.in_service() != s.tun;
-                if in_flight || misplaced || matches!(relay, Some(None)) {
-                    k.stop();
-                } else {
+                let whole = !(in_flight || misplaced || matches!(relay, Some(None)));
+                // 要重来的是旁路由内核时不在这里停（停了服务就撤阻断规则）：留着，下面起新的时由服务换
+                if whole || wanted && k.in_service() {
                     g.params = Some(RunParams {
                         controller_port: info.port,
                         secret: info.secret,
                         ..Default::default()
                     });
                     g.kernel = Some(k);
+                    g.side = info.gateway;
+                } else {
+                    k.stop();
+                }
+                if whole {
                     g.relay = relay.flatten();
                     g.compat = info.compat;
                     self.after_start(&mut g, &s);
                     return Ok(());
                 }
+                g.restart = g.kernel.is_some();
             }
             // mihomo 没接管上而 sing-box 还活着：别留着孤儿进程
             if let Some(mut r) = info.relay.as_ref().and_then(adopt) {
@@ -315,18 +354,22 @@ impl Engine {
                 let _ = self.set_proxy(&mut g, false); // 内核已不在，别让系统代理指向空端口
             }
         }
-        // 走到这里手上没有主内核：服务里若还有一个（run.json 丢了、接管不上），就是孤儿，
-        // 可能还占着 TUN；用户态杀不了 root 进程，经服务停（3a 设计 §4.3）
+        // 服务里若还有手上没有的内核（run.json 丢了、接管不上），就是孤儿，可能还占着 TUN；用户态杀不了
+        // root 进程，经服务停（3a 设计 §4.3）。要作为旁路由的不停：起新的时服务自己换，停了就撤阻断规则
         let sock = &self.svc.socket;
-        // 过期的服务也能应答 `Status`、`Stop`（这两个的形状永远兼容）
-        if matches!(
-            service::state(sock),
-            ServiceState::Ready | ServiceState::Outdated
-        ) && matches!(
-            service::call(sock, &Req::Status),
-            Ok(Resp::Status { running: true, .. })
-        ) {
-            let _ = service::call(sock, &Req::Stop);
+        if !wanted {
+            // 过期的服务也能应答 `Status`、`Stop`（这两个的形状永远兼容）
+            if self.side.get().is_some() {
+                self.stop_router(); // 没有内核也可能还留着转发开关和阻断规则
+            } else if matches!(
+                service::state(sock),
+                ServiceState::Ready | ServiceState::Outdated
+            ) && matches!(
+                service::call(sock, &Req::Status),
+                Ok(Resp::Status { running: true, .. })
+            ) {
+                let _ = service::call(sock, &Req::Stop);
+            }
         }
         if s.active.is_none() {
             return Ok(());
@@ -355,7 +398,7 @@ impl Engine {
             return;
         }
         let dir = self.store.singbox_dir();
-        Self::stop_kernels(g);
+        self.make_way(g, &s);
         if let Ok(k) = self.start_kernel(
             g,
             Flavor::SingBox,
@@ -375,7 +418,7 @@ impl Engine {
     /// good.yaml 里写死的是当时的控制接口与密钥，所以要从它读回来，不能用新生成的。
     /// 好配置的位置与设置不一致就什么都不起（见 `placement_ok`）。
     pub(super) fn restore_good(&self, g: &mut Inner) {
-        // 只在主内核没在跑时调用：旧中转无论恢复成不成都没用了，留着会成孤儿
+        // 只在主内核没在跑、或者就要换掉它时调用：旧中转无论恢复成不成都没用了，留着会成孤儿
         if let Some(mut r) = g.relay.take() {
             r.stop();
         }
@@ -408,6 +451,7 @@ impl Engine {
                 Err(_) => return,
             }
         }
+        self.make_way(g, &s);
         let started = self.start_kernel(
             g,
             Flavor::Mihomo,
@@ -459,7 +503,7 @@ impl Engine {
             // 位置与设置不符也算不健康：一个 tick 内停旧起新；重试仍受 retry_apply_at 节制，
             // 回退仍受 placement_ok 限制（不会退回另一位置）
             let healthy = Self::running(&mut g)
-                && Self::placed(&g, &s)
+                && self.placed(&g, &s)
                 && (!slept || g.kernel.as_ref().is_some_and(|k| k.api.alive()));
             let may_retry = g.retry_apply_at.is_none_or(|t| Instant::now() >= t);
             if healthy {
@@ -467,14 +511,17 @@ impl Engine {
             }
             if !healthy && may_retry {
                 let quit = std::mem::take(&mut g.crashed);
-                let old = g.kernel.take();
                 // 在跑过才说。一直起不来的已经说过，启动时没起来的由 `start` 说，用户操作时没起来的他看到了
-                let lost = quit || old.is_some();
-                if let Some(mut k) = old {
-                    k.stop();
-                }
+                let lost = quit || g.kernel.is_some();
+                self.make_way(&mut g, &s);
+                // 旁路由的内核这时还留着：也要停旧起新，卡住的内核热重载救不回来
+                g.restart = g.kernel.is_some();
                 // ponytail: mihomo 与 sing-box 没起来时都是 60 秒重试一次；设计 §6 写“按退避重启”，要指数退避就改这里
                 let r = self.apply_locked(&mut g);
+                // 留着的旧内核让 `apply_locked` 以为不用等：别每个 tick 都重试
+                if r.is_err() && !self.placed(&g, &s) {
+                    g.retry_apply_at = Some(Instant::now() + Duration::from_secs(60));
+                }
                 if lost {
                     self.tell_restart(&mut g, quit, r);
                 }
@@ -549,6 +596,8 @@ impl Engine {
         g.params = None;
         // 还没接管就退出：记录是上次的，留给下次启动收拾
         if g.started || owns {
+            // 退出应用要让系统恢复原样，内核早就崩了的旁路由也一样
+            self.stop_router();
             self.persist_run(&g); // 代理没关成就留着记录，下次启动再关
         }
         self.quitting.store(false, Relaxed);
@@ -834,6 +883,7 @@ mod tests {
                 starting: Some(old.clone()),
                 singbox: false,
                 service: false,
+                gateway: None,
             })
             .unwrap();
         let e2 = Down(engine_on(&t.store, &t.bin, &t.calls));

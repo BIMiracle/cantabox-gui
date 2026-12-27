@@ -43,6 +43,11 @@ pub enum Req {
     SetMode(String),
     SetSystemProxy(bool),
     SetTun(bool),
+    /// 旁路由开关（只有 Linux），会一起打开 TUN；`dev` 空 = 默认路由那块网卡
+    SetGateway {
+        on: bool,
+        dev: String,
+    },
     /// 新建一个全局脚本，给的是名称
     AddScript(String),
     SetScript {
@@ -291,6 +296,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetMode(m) => unit(e.set_mode(&m)),
         Req::SetSystemProxy(on) => unit(e.set_system_proxy(on)),
         Req::SetTun(on) => unit(e.set_tun(on)),
+        Req::SetGateway { on, dev } => unit(e.set_gateway(on, &dev)),
         Req::AddScript(name) => e.add_script(&name).map_or_else(Resp::Err, Resp::Id),
         Req::SetScript { id, on } => unit(e.set_script(&id, on)),
         Req::RemoveScript(id) => unit(e.remove_script(&id)),

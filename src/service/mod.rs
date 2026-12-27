@@ -332,6 +332,11 @@ pub mod testing {
     /// `bin_dir` = 真实 mihomo 所在目录（`CANTABOX_MIHOMO` 或 spikes/relay/bin）；找不到返回 None，
     /// 调用方跳过（同现有测试）。sing-box 要在同一目录，用到它的测试自己检查
     pub fn start() -> Option<(tempfile::TempDir, Opts)> {
+        start_with(|_| {})
+    }
+
+    /// 同 `start`，起服务前再改一下选项（旁路由的测试换上假的系统、换掉内核）
+    pub fn start_with(edit: impl FnOnce(&mut Opts)) -> Option<(tempfile::TempDir, Opts)> {
         let m = std::env::var_os("CANTABOX_MIHOMO")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -339,7 +344,10 @@ pub mod testing {
             });
         match m.parent() {
             Some(dir) if dir.join(Flavor::Mihomo.exe()).is_file() => {
-                Some(serve_in(dir.to_path_buf()))
+                let (d, mut o) = opts(dir.to_path_buf());
+                edit(&mut o);
+                serve(o.clone()).unwrap();
+                Some((d, o))
             }
             _ => {
                 eprintln!("跳过：找不到 mihomo（设置 CANTABOX_MIHOMO，文件名须为 mihomo）");

@@ -41,6 +41,14 @@ pub struct Status {
     pub mode_switch: bool,
     /// TUN 设置值（不是内核此刻的位置；开关失败时已改回）
     pub tun: bool,
+    /// 旁路由开关和局域网网卡的设置值（网卡空 = 默认路由那块）
+    #[serde(default)]
+    pub gateway: bool,
+    #[serde(default)]
+    pub gateway_dev: String,
+    /// 旁路由时要告诉用户的话：防火墙挡着转发、主路由在分发 IPv6、系统开关没还原成
+    #[serde(default)]
+    pub gateway_note: Option<String>,
     pub service: ServiceState,
     /// 全局脚本，按运行顺序
     #[serde(default)]
@@ -179,6 +187,7 @@ impl Engine {
             }
         });
         let scripts = scripts.collect();
+        let gateway_note = self.side_note(&g);
         Status {
             running,
             error: g.error.as_ref().map(|e| localize(&e.why)),
@@ -213,6 +222,9 @@ impl Engine {
                 .map(|r| (r.api.port, r.api.secret.clone())),
             mode_switch: !running || g.mode_switch,
             tun: s.tun,
+            gateway: s.gateway,
+            gateway_dev: s.gateway_dev,
+            gateway_note,
             service,
             scripts,
             applied: g.applied,

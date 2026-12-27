@@ -388,7 +388,12 @@ pub fn ensure(sys: &Sys, backup: &Path) -> Result<(), String> {
 /// 内核不接管的网卡（`tun.exclude-interface`），按现在有的网卡算。网卡名来自 `/sys/class/net`。
 /// 读不到返回错误：当成“没有别的网卡”就什么都不排除了
 pub fn others(sys: &Sys, dev: &str) -> Result<Vec<String>, String> {
-    let entries: Vec<_> = std::fs::read_dir(&sys.nics)
+    others_in(&sys.nics, dev)
+}
+
+/// 同 `others`，给定 `/sys/class/net`。托盘的看护也按它算，清单变了才重起内核
+pub fn others_in(nics: &Path, dev: &str) -> Result<Vec<String>, String> {
+    let entries: Vec<_> = std::fs::read_dir(nics)
         .and_then(Iterator::collect)
         .map_err(|e| {
             trf!(

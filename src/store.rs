@@ -38,6 +38,10 @@ pub struct Settings {
     pub active: Option<String>,
     /// TUN 模式：内核改由 root 服务起（第三阶段 3a）。旧设置文件没有这个键，缺省关
     pub tun: bool,
+    /// 作为旁路由（只有 Linux，开着 TUN 时才生效）
+    pub gateway: bool,
+    /// 旁路由的局域网网卡；空 = 默认路由那块
+    pub gateway_dev: String,
     /// 老的那个全局脚本（`OLD_SCRIPT`）开着没有。应用内升级失败会退回旧版，旧版只认这个
     pub script: bool,
     /// 全局脚本，按运行顺序；None = 旧版写的设置。读用 `Store::scripts`，写用 `set_scripts`
@@ -155,6 +159,8 @@ impl Default for Settings {
             system_proxy: false,
             active: None,
             tun: false,
+            gateway: false,
+            gateway_dev: String::new(),
             script: false,
             scripts: None,
             theme: "dark".into(),
@@ -305,6 +311,21 @@ pub struct RunInfo {
     /// 主内核跑在 TUN 服务（root）里：接管后的停止、重载都要经服务（3a 设计 §4.3）
     #[serde(default)]
     pub service: bool,
+    /// 主内核是作为旁路由起的：接管后据此判断要不要重起
+    #[serde(default)]
+    pub gateway: Option<SideRun>,
+}
+
+/// 起旁路由内核时本机的样子，变了就要重起内核。整个记下来，托盘不在时变了的接管后也看得出来
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SideRun {
+    /// 局域网那块网卡
+    pub dev: String,
+    /// 它的地址：上游的内核起来以后不再更新本机地址表
+    pub addrs: Vec<std::net::Ipv4Addr>,
+    /// 内核不接管的网卡（`service::gateway::exclude`），服务起内核时算的。多出来的网卡不在清单里，
+    /// 那边的设备能用上代理
+    pub others: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1160,6 +1181,7 @@ mod tests {
             starting: None,
             singbox: false,
             service: true,
+            gateway: None,
         })
         .unwrap();
         assert_eq!(s.load_run().unwrap().port, 9);
