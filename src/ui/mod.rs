@@ -541,13 +541,14 @@ fn prefer_han_fonts() {
 
 /// 窗口进程：关窗后事件循环退出，进程随之退出。
 pub fn run() -> Result<(), Box<dyn Error>> {
-    // 软件渲染比 femtovg 省约 70 MB（phase1 报告实测）；SLINT_BACKEND 可覆盖
+    // 软件渲染比 femtovg 省约 70 MB（phase1 报告实测）；SLINT_BACKEND 可覆盖（没指定的由 `select` 去读它）
+    let mut backend = slint::BackendSelector::new();
     if std::env::var_os("SLINT_BACKEND").is_none() {
-        slint::BackendSelector::new()
+        backend = backend
             .backend_name("winit".into())
-            .renderer_name("software".into())
-            .select()?;
+            .renderer_name("software".into());
     }
+    crate::platform::macos::regular_app(backend).select()?;
     let dir = crate::store::data_dir();
     let store = crate::store::Store::new(dir.clone())?;
     // 主题和语言直接读设置文件：等托盘应答的话会先闪一下暗色中文

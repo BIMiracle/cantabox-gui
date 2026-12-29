@@ -73,6 +73,10 @@
 			<string>Owner</string>
 		</dict>
 	</array>
+	<!-- 菜单栏应用：托盘进程不占 Dock。只靠启动后改激活策略不够，应用再被打开一次时系统会提回普通应用（issue #1）。
+	     窗口进程要 Dock 图标，启动时自己声明（`platform::macos::regular_app`） -->
+	<key>LSUIElement</key>
+	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>NSHighResolutionCapable</key>

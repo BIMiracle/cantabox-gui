@@ -1,6 +1,7 @@
 use crate::platform::{InstallArgs, sh_quote, xml_escape};
 
-/// 托盘进程不占 Dock。必须在事件循环启动之后调用（winit 在 didFinishLaunching 里会设回 Regular）。
+/// 托盘进程不占 Dock。安装包里 `Info.plist` 的 `LSUIElement` 已经是这样，这里管不在安装包里的（`cargo run`）：
+/// winit 在 didFinishLaunching 里会把它设成 Regular，所以必须在事件循环启动之后调用。
 #[cfg(target_os = "macos")]
 pub fn set_accessory() {
     use objc2::MainThreadMarker;
@@ -13,6 +14,22 @@ pub fn set_accessory() {
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_accessory() {}
+
+/// 窗口进程要占 Dock、有菜单栏：安装包声明了 `LSUIElement`，不说的话窗口也没有。
+/// 交给 winit 在 didFinishLaunching 里设，晚了再改的话菜单栏点不动，要切走再切回来
+#[cfg(target_os = "macos")]
+pub fn regular_app(backend: slint::BackendSelector) -> slint::BackendSelector {
+    use slint::winit_030::winit::event_loop::EventLoop;
+    use slint::winit_030::winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+    let mut events = EventLoop::with_user_event();
+    events.with_activation_policy(ActivationPolicy::Regular);
+    backend.with_winit_event_loop_builder(events)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn regular_app(backend: slint::BackendSelector) -> slint::BackendSelector {
+    backend
+}
 
 /// 菜单栏上我们的那个按钮。Slint 不给，从自己的窗口里找；托盘进程只有这一个
 #[cfg(target_os = "macos")]
@@ -598,6 +615,15 @@ mod tests {
             assert!(compact.contains(&part), "缺: {part}");
         }
         assert_eq!(compact.matches("CFBundleURLSchemes").count(), 4);
+    }
+
+    /// 菜单栏应用要在安装包里声明：只靠启动后改激活策略，应用再被打开一次时系统会把托盘进程提回普通应用，
+    /// 和窗口进程各占一个 Dock 图标（issue #1）
+    #[test]
+    fn info_plist_declares_a_menu_bar_app() {
+        let plist = include_str!("../../packaging/Info.plist");
+        let compact: String = plist.split_whitespace().collect();
+        assert!(compact.contains("<key>LSUIElement</key><true/>"));
     }
 
     #[test]
