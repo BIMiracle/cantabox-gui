@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# 同一分支重复手动触发只留最新的；打标签的不取消，免得停在建发布的半路
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 env:
   RUSTUP_TOOLCHAIN: '1.100.1'
 
@@ -64,6 +69,8 @@ jobs:
         with:
           name: ${{ matrix.family }}-${{ matrix.arch }}
           if-no-files-found: error
+          # 缺省 90 天。打标签的包马上挂到发布上；手动出的包够下载去试就行
+          retention-days: 7
           path: |
             dist/*.dmg
             dist/*-setup.exe

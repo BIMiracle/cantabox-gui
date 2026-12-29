@@ -8,12 +8,23 @@ on:
 permissions:
   contents: read
 
+# 同一分支又推了新的，旧的就不用跑完了。main 每个提交各占一组，一个都不取消
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 env:
   # 钉住版本：clippy 带 -D warnings，换新版可能凭空冒出新告警
   RUSTUP_TOOLCHAIN: '1.100.1'
+  # 调试信息和增量编译产物在 CI 上用不着，却占掉 target 的大半，缓存顶着仓库 10 GB 的上限。
+  # 改这两项要连缓存 key 的前缀一起换：key 命中时不会重新保存，会一直拿旧缓存、每次重编依赖
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   test:
+    # 本仓库的分支在 push 时已经跑过；pull_request 只为外部 fork
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -42,8 +53,8 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: ci-${{ matrix.platform }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'packaging/kernels.lock') }}
-          restore-keys: ci-${{ matrix.platform }}-${{ env.RUSTUP_TOOLCHAIN }}-
+          key: ci2-${{ matrix.platform }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'packaging/kernels.lock') }}
+          restore-keys: ci2-${{ matrix.platform }}-${{ env.RUSTUP_TOOLCHAIN }}-
       # 设计 §11：用随包版本的真实内核自检生成的配置
       - name: 内核
         run: |
