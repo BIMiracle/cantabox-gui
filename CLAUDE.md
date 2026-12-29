@@ -63,7 +63,7 @@ scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB�
 - `src/main.rs` 只做参数分发；`slint::include_modules!()` 把 `ui/app.slint`（由 `build.rs` 编译，再 re-export `window.slint`、`tray.slint`）生成的 `MainWindow`、`TrayApp` 暴露在 crate 根，其他模块用 `crate::MainWindow` 引用。
 - 托盘在 `.slint` 里是 `SystemTrayIcon` 根组件，不是 Rust 里建的菜单。菜单和热键的动作做完经 `platform::notify` 发系统通知；开发实例和单测不发，别绕过这道判断。每秒会变的属性（`title`、`icon`、`tooltip` 用的）不能在 `Menu {}` 里读：菜单里读到的属性一变，整个菜单就重建，正打开着的会被关掉。菜单宽度不能随节点名变：会变的字都过 `tray::text` 里的 `fit`。macOS 的两行网速不走 `title`（换行时上面一行被裁掉），由 `macos::show_speed` 直接给状态栏按钮设；左键点图标出的也是菜单，图标由系统代管，应用收不到点击。
 - 窗口进程强制 `winit` + `software` 渲染器（比 femtovg 省约 70 MB），环境变量 `SLINT_BACKEND` 可覆盖；改渲染器要重新量内存。
-- macOS：托盘进程要 `Accessory`（不占 Dock），**必须在事件循环启动后**用 `Timer::single_shot(ZERO, …)` 设置，否则被 winit 改回 Regular。平台专有代码放 `src/platform/<平台>.rs`，用 `cfg` 提供其他平台的空实现，调用处不写 `cfg`。
+- macOS：托盘进程不占 Dock，靠 `Info.plist` 的 `LSUIElement`（只在启动后改激活策略的话，应用再被打开一次时系统会提回普通应用，出两个 Dock 图标）；窗口进程经 `platform::macos::regular_app` 在选后端时声明自己是普通应用。不在安装包里的托盘另外还要 `set_accessory`，**必须在事件循环启动后**用 `Timer::single_shot(ZERO, …)` 设置，否则被 winit 改回 Regular。平台专有代码放 `src/platform/<平台>.rs`，用 `cfg` 提供其他平台的空实现，调用处不写 `cfg`。
 
 **核心约束**（实现时容易违背）：
 
