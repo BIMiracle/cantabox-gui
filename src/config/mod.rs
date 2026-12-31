@@ -1125,9 +1125,9 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
     if !m.contains_key("unified-delay") {
         m.insert("unified-delay".into(), true.into());
     }
-    // 连接页要说是哪个程序；缺省的 `strict` 只在有进程类规则时才查
+    // 连接页默认显示程序名。订阅明确指定按需查询或关闭时，保留它的选择。
     let mode = m.get("find-process-mode").and_then(Value::as_str);
-    if !mode.is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+    if !mode.is_some_and(|v| v.eq_ignore_ascii_case("strict") || v.eq_ignore_ascii_case("off")) {
         m.insert("find-process-mode".into(), "always".into());
     }
     if s.tun {
@@ -1301,19 +1301,27 @@ mod tests {
         }
     }
 
-    /// 连接页要显示程序名：缺省的 `strict` 只在有进程类规则时才查。订阅明说不查的照它的
+    /// 没有指定时，连接页仍能显示程序名。显式指定 strict 时交给内核按需查询。
     #[test]
-    fn process_lookup_is_on() {
+    fn process_lookup_respects_mihomo_mode() {
         for (mode, want) in [
             ("", "always"),
-            ("find-process-mode: strict\n", "always"),
+            ("find-process-mode: always\n", "always"),
+            ("find-process-mode: strict\n", "strict"),
             ("find-process-mode: off\n", "off"),
+            ("find-process-mode: unknown\n", "always"),
+            ("find-process-mode: null\n", "always"),
             // 内核读它不分大小写
+            ("find-process-mode: Strict\n", "Strict"),
             ("find-process-mode: Off\n", "Off"),
         ] {
             let out = built(&format!("{mode}proxies: []"), &Settings::default());
             assert_eq!(out["find-process-mode"], want, "{mode}");
         }
+    }
+
+    #[test]
+    fn singbox_process_lookup_is_on() {
         for (route, want) in [
             ("", json!({"find_process": true})),
             (r#""route": null,"#, json!({"find_process": true})),
